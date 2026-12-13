@@ -1,0 +1,114 @@
+# Mesa mobile
+
+A **system-wide replacement for the Mali blob**: Mesa's Panfrost (GLES) and PanVK
+(Vulkan) running on MediaTek's **kbase** kernel driver, installed into the ROM so
+the compositor, the system UI and every app use Mesa instead of
+`libGLES_mali.so`. The blob is left installed for **OpenCL only**.
+
+Developed and shipped on the **itel RS4 (S666LN, MT6789, Mali-G57 MC2)** running
+Android 16 (PixelOS 17 / AICP on a 6.12 kbase kernel). Everything here is the
+fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
+
+## Status
+
+- GLES 3.1 and Vulkan 1.4 (PanVK over kbase) on a Mali-G57 MC2, both 64- and
+  32-bit ABIs.
+- AOSP GLES mustpass: **92,150 pass, 0 fail**, 8 warn (7,577 skipped).
+- Unity games run (Mobile Legends, PUBG Mobile), the launcher and the system UI
+  render on it every day.
+- **It is not faster than the blob everywhere.** On a 181-shader Unity corpus it
+  averages 1.20× the blob's frame time (14 shaders faster, the worst ~1.8×), and
+  some in-game scenes are correspondingly slower. Treat it as a working driver
+  with a known performance gap.
+- Known holes: PanVK's MSRTSS on AHB images (VK-CTS `ahb_color` crashes), one
+  D3D translation-layer title, and real MSRTT anti-aliasing resolve.
+
+## What is patched
+
+On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `b893e13c`):
+
+- **Valhall (v9) fragment compiler**: uniform-only preprocessing hoisted out of
+  the shader, 64-bit texture descriptors read from slot-aligned FAU positions,
+  `TEX_DUAL` for same-coordinate pairs, `ATEST.discard` folding, COLLECT staging
+  coalescing, f16 pack fusion, FAU push-range slot alignment.
+- **kbase/JM**: pass pipelining and draw chaining, busy-BO release without
+  waiting for the frame, sample-0 writeback for MSRTT formats v9 cannot average.
+- **Fixes**: narrow ASTC decode on v9, PUBG's MSRTT anti-aliasing hang (with a
+  driconf entry), plus the usual `PAN_MESA_DEBUG` / `debug.mesa.*` knobs.
+
+## Build
+
+Besides a Linux host this needs an **AOSP tree** (platform headers: IMapper 4.0,
+the HIDL/AIDL graphics headers, libc++) and an **NDK**. The device's vendor
+libraries are pulled from the phone: `libcutils`, `liblog`, `libhardware`,
+`libnativewindow`, `libsync`, `libgralloctypes`,
+`android.hardware.graphics.mapper@4.0.so`, `libc++.so`, ... plus a static
+libdrm.
+
+1. Build the host codegen tools **from this tree** (they must match it):
+
+   ```
+   meson setup host . -Dbuildtype=release -Dplatforms= -Dgallium-drivers= \
+     -Dvulkan-drivers= -Dtools=panfrost -Dprecomp-compiler=enabled \
+     -Dllvm=enabled -Dmesa-clc=enabled -Dglx=disabled -Degl=disabled \
+     -Dopengl=false -Dstatic-libclc=all
+   ninja -C host src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 \
+     src/panfrost/clc/panfrost_compile
+   ```
+
+2. Configure the Android target with a cross file (Android target triple, NDK
+   sysroot, a pkg-config path holding the device libraries, and a
+   `android.hardware.graphics.mapper` 4.0 `.pc`; without the latter Mesa falls
+   back to a generic gralloc layout and MediaTek AFBC surfaces misrender):
+
+   ```
+   meson setup build . --cross-file cross-android.ini -Dbuildtype=release \
+     -Dplatforms=android -Dandroid-stub=false -Dplatform-sdk-version=34 \
+     -Dpanfrost-kmds=kbase,panthor -Dpanfrost-rust=false -Dllvm=disabled \
+     -Dmesa-clc=system -Dprecomp-compiler=system \
+     -Dvulkan-drivers=panfrost -Dgallium-drivers=panfrost \
+     -Degl=enabled -Dgles1=enabled -Dgles2=enabled \
+     -Degl-lib-suffix=_mesa -Dgles-lib-suffix=_mesa \
+     -Dglx=disabled -Dgbm=disabled -Dopengl=false -Dglvnd=disabled \
+     -Dzstd=disabled -Dvideo-codecs=
+   ```
+
+3. `ninja -C build`, then `llvm-strip --strip-debug` these five outputs:
+   `vulkan.panvk.so`, `libEGL_mesa.so`, `libGLESv1_CM_mesa.so`,
+   `libGLESv2_mesa.so`, `libgallium_dri.so`. Build once per ABI
+   (`aarch64-linux-android`, `armv7a-linux-androideabi`).
+
+## Install into a device tree
+
+- `/vendor/lib64/egl/` (+ `/vendor/lib/egl/`): `libEGL_mesa.so`,
+  `libGLESv1_CM_mesa.so`, `libGLESv2_mesa.so`, `libgallium_dri.so`.
+- `/vendor/lib64/hw/` (+ `/vendor/lib/hw/`): `vulkan.panvk.so`.
+- Properties: `ro.hardware.egl=mesa`, `ro.hardware.vulkan=panvk`.
+- Keep the blob (`egl/mt6789/libGLES_mali.so`, `hw/vulkan.mali.so`) if the ROM
+  needs OpenCL; it is not used for GL or Vulkan any more.
+- sepolicy: give the Mesa libraries the same labels the blob had, and the same
+  access to the kbase nodes (`/dev/mali0`, its `ctx` directories, the GPU DVFS
+  nodes).
+- **gralloc names are device-specific.** The built libraries carry `DT_NEEDED`
+  on the ROM's mapper, `android.hardware.graphics.mapper@4.0.so` and
+  `libgralloctypes.so`. If your tree renames them (the RS4's does: both are
+  `-hot60` suffixed), rewrite those two `DT_NEEDED` entries with
+  `patchelf --replace-needed` on `libEGL_mesa.so` and `vulkan.panvk.so`, both
+  ABIs.
+
+## Adapt it to another Mali-G57 device
+
+- **Kernel**: any kbase (Mali Midgard) kernel works — that is the point of this
+  port. No kernel changes are needed for GL; PanVK needs the kbase job API and
+  the usual `mali0` device. GED helps for DVFS but is not required.
+- **gralloc**: mapper 4.0 with the vendor's layout tables (`u_gralloc`); that is
+  what the platform headers and the `.pc` above provide.
+- **Panel/SoC specifics** (GPU OPP table, thermal, display) stay in the device
+  tree; nothing here is RS4-specific except the numbers under *Status*.
+- Tested with Android 16 / API 34; older Android versions need the matching
+  platform headers but no source change.
+
+## Licence
+
+MIT, as Mesa. Upstream copyright notices are in every file; the fork's patches
+are marked in place.
