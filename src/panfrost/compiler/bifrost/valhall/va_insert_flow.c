@@ -651,23 +651,35 @@ va_fold_atest_discard(bi_context *ctx)
  * require specific slots. For the rest, we assign slots in a round-robin
  * fashion to reduce false dependencies when encoding waits.
  *
+ * A fused varying-texture fetch shares the slot of the preceding varying
+ * message: it reads the same varying buffer and (in the blob's validated
+ * form) reuses the interpolation position that message stored, so the two
+ * messages serialize in one slot instead of occupying two.
+ *
  * This should be called before va_insert_flow_control_nops.
  */
 void
 va_assign_slots(bi_context *ctx)
 {
    unsigned counter = 0;
+   unsigned varying_slot = 0;
 
    bi_foreach_instr_global(ctx, I) {
       if (I->op == BI_OPCODE_BARRIER) {
          I->slot = 7;
       } else if (I->op == BI_OPCODE_ZS_EMIT || I->op == BI_OPCODE_ATEST) {
          I->slot = 0;
+      } else if (I->op == BI_OPCODE_VAR_TEX_BUF_SINGLE) {
+         I->slot = varying_slot;
       } else if (bi_get_opcode_props(I)->message) {
          I->slot = counter++;
 
          if (counter == 3)
             counter = 0;
       }
+
+      if (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_VARYING ||
+          I->op == BI_OPCODE_VAR_TEX_BUF_SINGLE)
+         varying_slot = I->slot;
    }
 }

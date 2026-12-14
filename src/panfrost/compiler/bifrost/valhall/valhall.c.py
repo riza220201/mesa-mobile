@@ -62,7 +62,6 @@ SKIP = set([
         "VAR_TEX_GATHER",
         "VAR_TEX_GRADIENT",
         "VAR_TEX_DUAL",
-        "VAR_TEX_BUF_SINGLE",
         "VAR_TEX_BUF_GATHER",
         "VAR_TEX_BUF_GRADIENT",
         "VAR_TEX_BUF_DUAL",

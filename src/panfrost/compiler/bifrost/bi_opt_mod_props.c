@@ -485,6 +485,88 @@ bi_is_var_tex(bi_instr *var, bi_instr *tex)
           (tex->texture_index < 4) && (var->index < 8);
 }
 
+/*
+ * Valhall v9+: fuse a varying load into the texture fetch itself
+ * (VAR_TEX_BUF_SINGLE): the texture unit reads the coordinates straight from
+ * the varying buffer, so the coordinate load never issues a message of its
+ * own. This is the form the blob emits for `texture(tex, varying)` shaders
+ * (its 82 FS: one LD_VAR for the colour + one fused fetch), and the shape
+ * that closes the per-message cost gap for the texture*varying class.
+ *
+ * Constraints, from the ISA and the blob's validated form:
+ *  - FP32 varyings only (the ISA's own note), smooth, centre-sampled.
+ *  - The whole load is the coordinates: v2 feeding a 2D fetch through a
+ *    split/collect pair, every intermediate single-use.
+ *  - The varying offset encodes as the constant zero (the only form the
+ *    blob demonstrates), so only loads at buffer offset 0 fuse.
+ *  - Ordinary 2D fetch: no shadow, no array, no texel offset, no wide
+ *    indices, computed or zero LOD.
+ */
+static bool
+bi_optimizer_var_tex_buf(bi_context *ctx, bi_instr *var, bi_instr *split,
+                         bi_instr *collect, bi_instr *tex)
+{
+   if (var->op != BI_OPCODE_LD_VAR_BUF_IMM_F32)
+      return false;
+
+   if (var->register_format != BI_REGISTER_FORMAT_F32)
+      return false;
+
+   if (var->source_format != BI_SOURCE_FORMAT_F32)
+      return false;
+
+   if (var->sample != BI_SAMPLE_CENTER || var->update != BI_UPDATE_STORE)
+      return false;
+
+   if (var->index != 0)
+      return false;
+
+   if (split->nr_dests != 2)
+      return false;
+
+   if (!bi_is_equiv(split->src[0], var->dest[0]))
+      return false;
+
+   if (collect->op != BI_OPCODE_COLLECT_I32 || collect->nr_srcs != 2)
+      return false;
+
+   if (!bi_is_equiv(collect->src[0], split->dest[0]) ||
+       !bi_is_equiv(collect->src[1], split->dest[1]))
+      return false;
+
+   if (tex->op != BI_OPCODE_TEX_SINGLE)
+      return false;
+
+   if (tex->dimension != BI_DIMENSION_2D)
+      return false;
+
+   if (tex->shadow || tex->array_enable || tex->texel_offset ||
+       tex->wide_indices)
+      return false;
+
+   if (tex->va_lod_mode != BI_VA_LOD_MODE_COMPUTED_LOD &&
+       tex->va_lod_mode != BI_VA_LOD_MODE_ZERO_LOD)
+      return false;
+
+   if (!bi_is_equiv(tex->src[0], collect->dest[0]))
+      return false;
+
+   /* Construct the corresponding fused instruction where the texture is,
+    * so its descriptor sources dominate it. */
+   bi_builder b = bi_init_builder(ctx, bi_before_instr(tex));
+
+   bi_instr *I = bi_var_tex_buf_single_to(
+      &b, tex->dest[0], tex->src[1], tex->src[2], va_lut(0), false,
+      tex->dimension, false, tex->va_lod_mode);
+
+   I->register_format = tex->register_format;
+   I->write_mask = tex->write_mask;
+   I->skip = tex->skip;
+
+   /* Dead code elimination will clean up the load, split and collect */
+   return true;
+}
+
 static bool
 bi_optimizer_var_tex(bi_context *ctx, bi_instr *var, bi_instr *tex)
 {
@@ -567,6 +649,32 @@ bi_opt_mod_prop_backward(bi_context *ctx)
 
             use = tex;
             propagated = bi_optimizer_var_tex(ctx, I, use);
+         }
+
+         /* Valhall v9+: ld_var_buf_imm/split/collect/tex_single fuses into
+          * VAR_TEX_BUF_SINGLE (the blob's form for varying texture
+          * coordinates). Every intermediate must stay single-use, including
+          * the split's second destination. */
+         if (!propagated && ctx->arch >= 9 &&
+             I->op == BI_OPCODE_LD_VAR_BUF_IMM_F32 &&
+             use->op == BI_OPCODE_SPLIT_I32) {
+            bi_instr *collect = uses[use->dest[0].value];
+
+            if (collect && !BITSET_TEST(multiple, use->dest[0].value) &&
+                !BITSET_TEST(multiple, use->dest[1].value)) {
+               bi_instr *tex = uses[collect->dest[0].value];
+
+               if (tex && !BITSET_TEST(multiple, collect->dest[0].value)) {
+                  propagated = bi_optimizer_var_tex_buf(ctx, I, use, collect,
+                                                        tex);
+
+                  /* The fused instruction takes over the texture's
+                   * destination; the texture itself must go, or two
+                   * instructions define the same SSA value. */
+                  if (propagated)
+                     bi_remove_instruction(tex);
+               }
+            }
          }
 
          if (propagated) {

@@ -74,6 +74,7 @@ walk_bir_shader(bi_context *ctx, struct pan_shader_info *info)
          case BI_OPCODE_LD_VAR_BUF_IMM_F32:
          case BI_OPCODE_VAR_TEX_F16:
          case BI_OPCODE_VAR_TEX_F32:
+         case BI_OPCODE_VAR_TEX_BUF_SINGLE:
             if (instr->sample == BI_SAMPLE_CENTROID)
                info->fs.hsr.centroid_interpolation = true;
             FALLTHROUGH;

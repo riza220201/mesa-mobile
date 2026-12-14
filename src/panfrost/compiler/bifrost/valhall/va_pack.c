@@ -1104,6 +1104,49 @@ va_pack_instr(const bi_instr *I, unsigned arch)
       break;
    }
 
+   case BI_OPCODE_VAR_TEX_BUF_SINGLE: {
+      /* Image to read from (64-bit) */
+      hex |= ((uint64_t)va_pack_src(I, 0)) << 0;
+      va_validate_register_pair(I, 0);
+
+      /* Varying offset. Only the constant zero is emitted (the form the
+       * blob validates); it encodes as the FAU LUT zero. The common
+       * sr_write_count packing put the destination register in this field
+       * (the flags-false staging position); this instruction's staging
+       * lives at bits 40-45 instead, so clear the field first. */
+      hex &= ~(0xFFull << 16);
+      hex |= ((uint64_t)va_pack_src(I, 2)) << 16;
+
+      if (I->array_enable)
+         hex |= (1ull << 10);
+      if (I->shadow)
+         hex |= (1ull << 12);
+      if (I->skip)
+         hex |= (1ull << 39);
+
+      hex |= ((uint64_t)va_pack_lod_mode(I)) << 13;
+      hex |= ((uint64_t)I->dimension) << 28;
+
+      /* Centre + store computes its own interpolation position. */
+      hex |= ((uint64_t)VA_SAMPLE_AND_UPDATE_MODE_CENTER_STORE) << 33;
+
+      /* Texel result format: type + width from the register format (the
+       * blob's f16 form is s.16) */
+      if (bi_is_regfmt_16(I->register_format)) {
+         hex |= ((uint64_t)VA_REGISTER_TYPE_S) << 26;
+      } else {
+         hex |= ((uint64_t)VA_REGISTER_TYPE_F) << 26;
+         hex |= (1ull << 24);
+      }
+
+      /* Staging write: register lives at bits 40-45 for this instruction
+       * (flags-true position, unlike TEX's 16-21), mode bits = write */
+      hex |= ((uint64_t)va_pack_reg(I, I->dest[0])) << 40;
+      hex |= (0x2ull << 46);
+
+      break;
+   }
+
    default:
       if (!info.exact && I->op != BI_OPCODE_NOP)
          invalid_instruction(I, "opcode");

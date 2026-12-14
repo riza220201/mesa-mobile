@@ -55,6 +55,7 @@ bi_has_skip_bit(enum bi_opcode op)
    case BI_OPCODE_TEXS_CUBE_F32:
    case BI_OPCODE_VAR_TEX_F16:
    case BI_OPCODE_VAR_TEX_F32:
+   case BI_OPCODE_VAR_TEX_BUF_SINGLE:
       return true;
    default:
       return false;
@@ -80,6 +81,7 @@ bi_instr_uses_helpers(bi_instr *I)
       return !I->lod_mode; /* set for zero, clear for computed */
    case BI_OPCODE_TEX_SINGLE:
    case BI_OPCODE_TEX_DUAL:
+   case BI_OPCODE_VAR_TEX_BUF_SINGLE:
       return (I->va_lod_mode == BI_VA_LOD_MODE_COMPUTED_LOD) ||
              (I->va_lod_mode == BI_VA_LOD_MODE_COMPUTED_BIAS);
    case BI_OPCODE_TEX_GRADIENT:

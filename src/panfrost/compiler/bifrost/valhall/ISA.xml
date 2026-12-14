@@ -3817,7 +3817,7 @@
     <immediate name="sr_count" size="4" pseudo="true"/>
   </ins>
 
-  <ins name="VAR_TEX_BUF_SINGLE" title="Fused varying-texturing" unused="true" unit="VT">
+  <ins name="VAR_TEX_BUF_SINGLE" title="Fused varying-texturing" message="vartex" unit="VT">
     <opcode>
       <op val="0x130" start="48" mask="0x1FF"/>
     </opcode>
@@ -3839,6 +3839,7 @@
 
     <sr write="true"/>
     <src size="64">Image to read from</src>
+    <src pseudo="true">Dummy for IR</src>
     <src>Varying offset</src>
   </ins>
 

@@ -115,6 +115,17 @@ bi_count_write_registers(const bi_instr *ins, unsigned d)
             return primary + secondary;
       }
 
+      case BI_OPCODE_VAR_TEX_BUF_SINGLE: {
+         /* The staging write count comes from the texel write mask and its
+          * format (the sr_write_count field), not from sr_count: the fused
+          * form has no staging read, and the field tex->sr_count copied in
+          * at fusion counts the coordinate staging INPUT. */
+         unsigned chans = util_bitcount(ins->write_mask);
+
+         return bi_is_regfmt_16(ins->register_format) ? DIV_ROUND_UP(chans, 2)
+                                                      : chans;
+      }
+
       case BI_OPCODE_ACMPXCHG_I32:
          /* Reads 2 but writes 1 */
          return 1;

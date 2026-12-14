@@ -208,6 +208,7 @@ va_op_is_tex_desc(enum bi_opcode op)
    case BI_OPCODE_TEX_GRADIENT:
    case BI_OPCODE_TEX_FETCH:
    case BI_OPCODE_TEX_GATHER:
+   case BI_OPCODE_VAR_TEX_BUF_SINGLE:
       return true;
    default:
       return false;
