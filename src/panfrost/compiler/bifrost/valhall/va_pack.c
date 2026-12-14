@@ -1127,8 +1127,15 @@ va_pack_instr(const bi_instr *I, unsigned arch)
       hex |= ((uint64_t)va_pack_lod_mode(I)) << 13;
       hex |= ((uint64_t)I->dimension) << 28;
 
-      /* Centre + store computes its own interpolation position. */
-      hex |= ((uint64_t)VA_SAMPLE_AND_UPDATE_MODE_CENTER_STORE) << 33;
+      /* The sample-and-update mode is the blob's form: the fused fetch
+       * RETRIEVEs the interpolation position the preceding varying load
+       * stored (one position computation for both messages). The IR only
+       * models the two modes the fusion emits. */
+      assert(I->update == BI_UPDATE_STORE ||
+             I->update == BI_UPDATE_RETRIEVE);
+      hex |= ((uint64_t)(I->update == BI_UPDATE_RETRIEVE ?
+                         VA_SAMPLE_AND_UPDATE_MODE_RETRIEVE :
+                         VA_SAMPLE_AND_UPDATE_MODE_CENTER_STORE)) << 33;
 
       /* Texel result format: type + width from the register format (the
        * blob's f16 form is s.16) */
