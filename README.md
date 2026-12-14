@@ -16,16 +16,18 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
 - AOSP GLES mustpass: **92,150 pass, 0 fail**, 8 warn (7,577 skipped).
 - Unity games run (Mobile Legends, PUBG Mobile), the launcher and the system UI
   render on it every day.
-- **It is not faster than the blob everywhere.** On a 178-shader Unity corpus it
-  averages 1.28× the blob's frame time (a few shaders faster, the worst class
-  ~1.8×), and some in-game scenes are correspondingly slower. Treat it as a
-  working driver with a known performance gap.
+- **It is not faster than the blob everywhere.** On a 181-shader Unity corpus it
+  averages ~1.25× the blob's frame time; the varying+texture class (the blob's
+  fused fetch reusing a stored interpolation position) now matches the blob
+  within ~3 % (82: 1.375 vs 1.338 ms), and 14/181 shaders are faster than the
+  blob. Some in-game scenes are correspondingly slower. Treat it as a working
+  driver with a narrowed performance gap.
 - Known holes: PanVK's MSRTSS on AHB images (VK-CTS `ahb_color` crashes), one
   D3D translation-layer title, and real MSRTT anti-aliasing resolve.
 
 ## What is patched
 
-On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `4b805deb`):
+On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `240e8e4d`):
 
 - **Valhall (v9) fragment compiler**: uniform-only preprocessing hoisted out of
   the shader, 64-bit texture descriptors read from slot-aligned FAU positions,
@@ -35,7 +37,9 @@ On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `4b805deb`):
   8-byte/16-bit window once and each slot is swizzled out of it), and the
   blob's fused varying-texture fetch (`VAR_TEX_BUF_SINGLE`: a
   `texture(tex, varying)` coordinate load folds into the fetch itself, the
-  blob's own instruction shape).
+  blob's own instruction shape, which then reuses the interpolation
+  position another varying load stored — the blob's `.sample.store` +
+  `.retrieve` pair — halving the varying+texture class).
 - **kbase/JM**: pass pipelining and draw chaining, busy-BO release without
   waiting for the frame, sample-0 writeback for MSRTT formats v9 cannot average.
 - **Fixes**: narrow ASTC decode on v9, PUBG's MSRTT anti-aliasing hang (with a
