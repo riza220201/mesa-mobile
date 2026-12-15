@@ -403,9 +403,19 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
    props->timestamp_frequency = 0;
    if (!kbase_dev->is_csf && pan_arch(props->gpu_id) == 9) {
       props->gpu_can_query_timestamp = false;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__arm__)
       uint64_t frequency;
+#if defined(__aarch64__)
       __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+#else
+      /* 32-bit processes (zygote64_32 apps): CNTFRQ is the same register,
+       * read through CP15.  Without this, 32-bit PanVK never enabled the v9
+       * timestamps and reported Vulkan 1.3 while 64-bit reported 1.4.
+       */
+      uint32_t frequency32;
+      __asm__ volatile("mrc p15, 0, %0, c14, c0, 0" : "=r"(frequency32));
+      frequency = frequency32;
+#endif
       union kbase_ioctl_get_cpu_gpu_timeinfo req = {
          .in.request_flags = BASE_TIMEINFO_TIMESTAMP_FLAG,
       };
