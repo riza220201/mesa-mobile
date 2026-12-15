@@ -7,6 +7,7 @@
 
 #include "util/format/u_format.h"
 #include "util/u_gen_mipmap.h"
+#include "util/u_inlines.h"
 #include "util/u_surface.h"
 #include "pan_blitter.h"
 #include "pan_context.h"
@@ -235,6 +236,18 @@ panfrost_blitter_blit(struct pipe_context *pipe,
                                   info->src.format, false, false);
    pan_resource_modifier_legalize(ctx, pan_resource(info->dst.resource),
                                   info->dst.format, true, false);
+
+   /* A blit that writes every pixel of the destination does not need its
+    * old contents: drop the valid bit so the blit's batch does not preload
+    * the render target (the batch sets it again when it writes the
+    * surface). freedreno and zink invalidate on such blits for the same
+    * reason. The Android pre-rotation pass blits the whole window buffer,
+    * imported valid, every frame: this saves a full-buffer read per frame.
+    */
+   if (info->src.resource != info->dst.resource &&
+       util_blit_covers_whole_resource(info))
+      BITSET_CLEAR(pan_resource(info->dst.resource)->valid.data, 0);
+
    panfrost_blitter_blit_legalized(pipe, info);
 }
 

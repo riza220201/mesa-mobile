@@ -4592,6 +4592,15 @@ bi_compile_variant_nir(nir_shader *nir,
       bi_validate(ctx, "Pre-RA scheduling");
    }
 
+   /* Chain interpolation positions across varying loads: the first storing
+    * load computes the position, later ones RETRIEVE it. Runs on the final
+    * schedule order (the DAG scheduler treats a RETRIEVE and a STORE as
+    * independent, so chaining before scheduling lets them swap and the
+    * RETRIEVE read a position nobody stored — 1,514 dEQP fails, session 23).
+    * Also after mod_prop_backward, so the fused fetch's own mode is fixed. */
+   if (ctx->arch >= 9)
+      bi_opt_var_position_chain(ctx);
+
    bi_register_allocate(ctx);
 
    if (likely(optimize))

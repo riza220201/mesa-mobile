@@ -170,7 +170,7 @@ os_log_message(const char *message)
  *  2) replace '_' with '.'
  *  3) replace "MESA_" or prepend with "mesa."
  *  4) look for "debug.mesa." prefix
- *  5) look for "vendor.mesa." prefix
+ *  5) (mesa-mobile: no "vendor.mesa." lookup, see below)
  *  6) look for "mesa." prefix
  *
  * For example:
@@ -196,11 +196,16 @@ os_get_android_option(const char *name)
       }
    }
 
-   /* prefixes to search sorted by preference */
+   /* prefixes to search sorted by preference
+    *
+    * mesa-mobile: no "vendor." — app processes may not read vendor.* (no
+    * property_contexts entry for vendor.mesa.*), so every miss there was a
+    * denied lookup that libc logs ("Access denied finding property
+    * vendor.mesa.…", ~11 per app start). The ROM sets only debug.mesa.*.
+    */
    const char *prefices[] =
    {
       "debug.",
-      "vendor.",
 #if ANDROID_API_LEVEL < 33
       /* Before Android T, non-prefixed sysprops were allowed */
       "",

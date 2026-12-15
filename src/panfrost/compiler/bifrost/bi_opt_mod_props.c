@@ -721,6 +721,74 @@ bi_opt_mod_prop_backward(bi_context *ctx)
    free(multiple);
 }
 
+void
+bi_opt_var_position_chain(bi_context *ctx)
+{
+   /* Valhall v9 only: the sample-and-update modes used here (SAMPLE.STORE,
+    * CENTER.RETRIEVE) are the forms the r54p1 blob emits and the v9 ISA
+    * validates. */
+   if (ctx->arch < 9)
+      return;
+
+   bi_foreach_block(ctx, block) {
+      /* A varying message has a single interpolation position: the hidden
+       * register the VT unit reads for every message until the next STORE.
+       * The blob chains positions across plain varying loads: its 49 FS
+       * emits one `.sample.store` (the position computation) followed by a
+       * `.center.retrieve` on a DIFFERENT slot, so two messages share one
+       * position computation (session 21). Our loads all emit
+       * `.center.store` — one position per message.
+       *
+       * Do the same for every block: the first varying message that stores
+       * keeps its store (promoted to SAMPLE, the blob's form); every later
+       * store becomes a RETRIEVE. This pass runs AFTER the DAG scheduler, so
+       * the IR order IS the execution order and "earlier in the block" is
+       * exactly "a preceding, surviving store" (session 20's RETRIEVE rule).
+       * It must run post-schedule: a RETRIEVE and a STORE share no SSA
+       * values, so the scheduler will happily swap them and the RETRIEVE then
+       * reads a position nobody stored (1,514 dEQP fails, session 23).
+       */
+      bool position_stored = false;
+
+      bi_foreach_instr_in_block(block, I) {
+         if (bi_get_opcode_props(I)->message != BIFROST_MESSAGE_VARYING)
+            continue;
+
+         /* Flat loads do not interpolate at all — they read the attribute
+          * directly and never touch the hidden position register. On v9 they
+          * share this opcode with a FLAT source format, so filter by the
+          * format, not by the opcode. */
+         if (I->source_format == BI_SOURCE_FORMAT_FLAT16 ||
+             I->source_format == BI_SOURCE_FORMAT_FLAT32)
+            continue;
+
+         /* CLOBBER also writes the position, so a later load could reuse it,
+          * but it carries its own (explicit/centroid) sample semantics. Treat
+          * any non-CENTER store as a chain break: a centroid or explicit
+          * position must never be reused by a centre-qualified load. */
+         if (I->update != BI_UPDATE_STORE || I->sample != BI_SAMPLE_CENTER) {
+            if (I->update == BI_UPDATE_STORE)
+               position_stored = false;
+            continue;
+         }
+
+         if (!position_stored) {
+            /* The blob's form: SAMPLE.STORE computes the position for every
+             * message in the chain (its 49 FS pairs .sample.store with
+             * .center.retrieve). Safe here because this pass runs AFTER the
+             * scheduler, so nothing can reorder the pair afterwards. */
+            I->sample = BI_SAMPLE_SAMPLE;
+            position_stored = true;
+         } else {
+            /* A position is already stored in this block: reuse it. The
+             * sample mode is subsumed by RETRIEVE (the blob's
+             * `.center.retrieve` pairs update=1 with sample=center). */
+            I->update = BI_UPDATE_RETRIEVE;
+         }
+      }
+   }
+}
+
 /*
  * Lower pseudo instructions that exist to simplify the optimizer. Returns the
  * replacement instruction, or NULL if no replacement is needed.
