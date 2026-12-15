@@ -13,33 +13,43 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
 
 - GLES 3.1 and Vulkan 1.4 (PanVK over kbase) on a Mali-G57 MC2, both 64- and
   32-bit ABIs.
-- AOSP GLES mustpass: **92,150 pass, 0 fail**, 8 warn (7,577 skipped).
+- AOSP GLES mustpass: **92,148 pass, 0 fail**, 9 warn (7,577 skipped).
 - Unity games run (Mobile Legends, PUBG Mobile), the launcher and the system UI
   render on it every day.
 - **It is not faster than the blob everywhere.** On a 181-shader Unity corpus it
-  averages ~1.25× the blob's frame time; the varying+texture class (the blob's
-  fused fetch reusing a stored interpolation position) now matches the blob
-  within ~3 % (82: 1.375 vs 1.338 ms), and 14/181 shaders are faster than the
-  blob. Some in-game scenes are correspondingly slower. Treat it as a working
-  driver with a narrowed performance gap.
+  averages **1.14×** the blob's frame time, with 30/181 shaders faster than the
+  blob and 43 within 5 %. The varying-heavy classes now match or beat the blob
+  (the 49 class: 2.755 vs 2.756 ms, 147: 1.353 vs 1.339, 82: 1.373 vs 1.347;
+  113 0.89×, 150 0.80×, 152 0.85×). What is left is a family of two-load f16
+  fragment shaders (1.6-1.8×) and the per-fragment SFU/trig class (~1.2×), so
+  some in-game scenes are correspondingly slower. Treat it as a working driver
+  with a narrowed performance gap.
 - Known holes: PanVK's MSRTSS on AHB images (VK-CTS `ahb_color` crashes), one
   D3D translation-layer title, and real MSRTT anti-aliasing resolve.
 
 ## What is patched
 
-On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `240e8e4d`):
+On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `d00f8549`):
 
 - **Valhall (v9) fragment compiler**: uniform-only preprocessing hoisted out of
   the shader, 64-bit texture descriptors read from slot-aligned FAU positions,
   `TEX_DUAL` for same-coordinate pairs, `ATEST.discard` folding, COLLECT staging
   coalescing, f16 pack fusion, FAU push-range slot alignment, one varying
   message per packed slot run (a `LD_VAR_BUF` reads a whole 16-byte/32-bit or
-  8-byte/16-bit window once and each slot is swizzled out of it), and the
+  8-byte/16-bit window once and each slot is swizzled out of it), the
   blob's fused varying-texture fetch (`VAR_TEX_BUF_SINGLE`: a
   `texture(tex, varying)` coordinate load folds into the fetch itself, the
   blob's own instruction shape, which then reuses the interpolation
   position another varying load stored — the blob's `.sample.store` +
-  `.retrieve` pair — halving the varying+texture class).
+  `.retrieve` pair — halving the varying+texture class), and the same
+  position chaining across plain varying loads: the first varying store of a
+  block computes the interpolation position once (`.sample.store`) and every
+  later load in that block retrieves it (`.center.retrieve`), so N messages
+  cost one position computation instead of N. That closed the worst class
+  (49: 3.63 → 2.76 ms, the blob's own number) and moved 147/113/150 with it.
+  The pass has to run after the instruction scheduler: a retrieve and a store
+  share no dataflow edge, so the scheduler will otherwise swap them and the
+  retrieve interpolates from a position nobody stored.
 - **kbase/JM**: pass pipelining and draw chaining, busy-BO release without
   waiting for the frame, sample-0 writeback for MSRTT formats v9 cannot average.
 - **Fixes**: narrow ASTC decode on v9, PUBG's MSRTT anti-aliasing hang (with a
