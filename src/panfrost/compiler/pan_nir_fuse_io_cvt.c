@@ -143,6 +143,18 @@ fuse_tex_instr(struct nir_builder *b, nir_tex_instr *tex)
    unsigned converted_bit_size = orig_bit_size == 32 ? 16 : 32;
    bool is_mp = false;
 
+   /* Only ever narrow a texture, never widen it.  Folding a widening
+    * conversion into a load is a win (the cvt disappears); folding one into a
+    * texture sample is a loss, because the message's destination is what costs
+    * time: on Valhall a 32-bit destination fetch costs ~1.15 ms per draw more
+    * than a 16-bit one, independent of TEX_DUAL pairing and of ALU work
+    * (session 24: mesa 2.770 vs 1.585 on the same shader).  Widening here
+    * undoes the mediump destination the GL front end had already chosen and
+    * puts an f2f32 back on top, which is strictly worse.
+    */
+   if (orig_bit_size == 16)
+      return false;
+
    if (!uses_are_all_cvt(&tex->def, converted_bit_size, &is_mp))
       return false;
 
