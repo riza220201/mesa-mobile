@@ -13,23 +13,24 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
 
 - GLES 3.1 and Vulkan 1.4 (PanVK over kbase) on a Mali-G57 MC2, both 64- and
   32-bit ABIs.
-- AOSP GLES mustpass: **92,148 pass, 0 fail**, 9 warn (7,577 skipped).
+- AOSP GLES mustpass: **92,150 pass, 0 fail**, 8 warn (7,577 skipped).
 - Unity games run (Mobile Legends, PUBG Mobile), the launcher and the system UI
   render on it every day.
 - **It is not faster than the blob everywhere.** On a 181-shader Unity corpus it
-  averages **1.14×** the blob's frame time, with 30/181 shaders faster than the
+  averages **1.14×** the blob's frame time, with ~35/181 shaders faster than the
   blob and 43 within 5 %. The varying-heavy classes now match or beat the blob
   (the 49 class: 2.755 vs 2.756 ms, 147: 1.353 vs 1.339, 82: 1.373 vs 1.347;
-  113 0.89×, 150 0.80×, 152 0.85×). What is left is a family of two-load f16
-  fragment shaders (1.6-1.8×) and the per-fragment SFU/trig class (~1.2×), so
-  some in-game scenes are correspondingly slower. Treat it as a working driver
-  with a narrowed performance gap.
+  113 0.89×, 150 0.80×, 152 0.85×), and as of the latest work so do the
+  texture-heavy ones (69 0.93×, 165 1.19×, 166 1.24×, from 1.6-1.65×). What is
+  left is the per-fragment SFU/trig class (~1.2×) and shaders whose cost is pure
+  ALU rather than messaging, so some in-game scenes are correspondingly slower.
+  Treat it as a working driver with a narrowed performance gap.
 - Known holes: PanVK's MSRTSS on AHB images (VK-CTS `ahb_color` crashes), one
   D3D translation-layer title, and real MSRTT anti-aliasing resolve.
 
 ## What is patched
 
-On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `d00f8549`):
+On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `02adf474`):
 
 - **Valhall (v9) fragment compiler**: uniform-only preprocessing hoisted out of
   the shader, 64-bit texture descriptors read from slot-aligned FAU positions,
@@ -50,6 +51,18 @@ On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `d00f8549`):
   The pass has to run after the instruction scheduler: a retrieve and a store
   share no dataflow edge, so the scheduler will otherwise swap them and the
   retrieve interpolates from a position nobody stored.
+- **Texture destination width**: a `mediump` sampler's value may be computed at
+  16 bits, and the colour conversion pass now only ever *narrows* a texture —
+  folding a widening conversion into a load is a win (the convert disappears),
+  but folding one into a texture sample is a loss, because the message's
+  destination is what costs time. A 32-bit destination fetch costs roughly
+  1.1 ms per draw more than a 16-bit one here, independent of `TEX_DUAL`
+  pairing and of ALU work, so the Unity shaders were sampling at 32 bits where
+  the blob samples at 16. The fetch becomes `TEX_SINGLE ... .16` with the
+  widening convert re-inserted above it: 69 2.89 → 1.64 ms, 165 2.78 → 2.00,
+  166 2.77 → 2.05, and the whole corpus improves 1.1 % with 12 shaders better
+  and 2 worse (two ALU-bound shadow samplers pay the converts they used to have
+  folded away).
 - **kbase/JM**: pass pipelining and draw chaining, busy-BO release without
   waiting for the frame, sample-0 writeback for MSRTT formats v9 cannot average.
 - **Fixes**: narrow ASTC decode on v9, PUBG's MSRTT anti-aliasing hang (with a
