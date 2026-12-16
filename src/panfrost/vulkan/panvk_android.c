@@ -159,6 +159,15 @@ panvk_android_create_gralloc_image(VkDevice device,
          return panvk_error(device, result);
       }
 
+      /* The image carries the MSRTSS flag but the deferred AHB path returned
+       * from panvk_CreateImage() before create_ms_images(). The shadow images
+       * are created now (at deferred-init time), once the image's format and
+       * size are known; their memory is allocated at bind time.
+       */
+      if (vk_image_create_flags(pCreateInfo) &
+          VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)
+         panvk_create_ms_images_from_vk(dev, img, pCreateInfo, pAllocator);
+
       *pImage = panvk_image_to_handle(img);
       return VK_SUCCESS;
    }
@@ -222,7 +231,8 @@ panvk_android_get_wsi_memory(struct panvk_device *dev,
 
 static VkResult
 panvk_android_ahb_image_init(struct AHardwareBuffer *ahb,
-                             struct panvk_image *img)
+                             struct panvk_image *img,
+                             VkDevice device)
 {
    VkResult result;
 
@@ -245,6 +255,18 @@ panvk_android_ahb_image_init(struct AHardwareBuffer *ahb,
    result = panvk_image_init(img, img->vk.android_deferred_create_info);
    if (result != VK_SUCCESS)
       return result;
+
+   /* Same deferred-init hook as the ANB path: the shadow images are created
+    * when the AHB's real layout is known, at import time. Their memory is
+    * allocated at bind time.
+    */
+   if (vk_image_create_flags(img->vk.android_deferred_create_info) &
+       VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) {
+      VK_FROM_HANDLE(panvk_device, dev, device);
+      panvk_create_ms_images_from_vk(
+         dev, img, img->vk.android_deferred_create_info,
+         &dev->vk.alloc);
+   }
 
    return VK_SUCCESS;
 }
@@ -274,7 +296,7 @@ panvk_android_import_ahb_memory(VkDevice device,
    if (dedicated_info && dedicated_info->image != VK_NULL_HANDLE) {
       img_handle = dedicated_info->image;
       VK_FROM_HANDLE(panvk_image, img, img_handle);
-      result = panvk_android_ahb_image_init(ahb, img);
+      result = panvk_android_ahb_image_init(ahb, img, device);
       if (result == VK_SUCCESS) {
          result = panvk_android_get_image_mem_reqs(device, img_handle,
                                                    dma_buf_fd, &mem_reqs);

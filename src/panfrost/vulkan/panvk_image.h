@@ -16,6 +16,9 @@
 
 #define PANVK_MAX_PLANES 3
 
+/* One shadow image each for 2x 4x 8x 16x MSRTSS. */
+#define PANVK_MAX_MS_IMAGES 4
+
 struct panvk_device_memory;
 struct panvk_physical_device;
 
@@ -43,7 +46,27 @@ struct panvk_image {
    struct panvk_image_plane planes[PANVK_MAX_PLANES];
 
    /* One image each for 2x 4x 8x 16x. We don't support more than 16x. */
-   VkImage ms_imgs[4];
+   VkImage ms_imgs[PANVK_MAX_MS_IMAGES];
+
+   /* Memory backing ms_imgs[] when they can't live in the image's own
+    * allocation because that allocation was imported (AHB/ANB/dma-buf) and
+    * has a fixed size. NULL when the shadow images are appended to the
+    * image's allocation, and for unsupported sample counts.
+    */
+   VkDeviceMemory ms_mem[PANVK_MAX_MS_IMAGES];
+
+   /* The parent image's allocation is imported (AHB/ANB), so the shadow
+    * images got their own memory instead of being appended to it.
+    */
+   bool ms_mem_imported;
+
+   /* The shadow images have been created (the deferred paths can call
+    * create_ms_images() more than once).
+    */
+   bool ms_imgs_created;
+
+   /* ms_mem[] has been allocated for this imported image. */
+   bool ms_mem_allocated;
 
    /* If an image can track validity of CRC even when external access is
     * possible. */
@@ -52,6 +75,16 @@ struct panvk_image {
    /* Whether this image is part of a WSI swapchain. */
    bool wsi_swapchain_image;
 };
+
+struct panvk_device;
+
+/* The AHB/ANB create paths return before the normal create path reaches
+ * create_ms_images(); they call this once their image is initialised.
+ */
+void panvk_create_ms_images_from_vk(struct panvk_device *dev,
+                                    struct panvk_image *img,
+                                    const VkImageCreateInfo *pCreateInfo,
+                                    const VkAllocationCallbacks *pAllocator);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_image, vk.base, VkImage,
                                VK_OBJECT_TYPE_IMAGE)

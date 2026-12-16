@@ -754,6 +754,9 @@ create_ms_images(struct panvk_device *dev, struct panvk_image *img,
                  const VkImageCreateInfo *pCreateInfo,
                  const VkAllocationCallbacks *pAllocator)
 {
+   if (img->ms_imgs_created)
+      return;
+
    struct panvk_physical_device *pdev =
       to_panvk_physical_device(dev->vk.physical);
 
@@ -771,7 +774,11 @@ create_ms_images(struct panvk_device *dev, struct panvk_image *img,
       .pNext = &info_usage2,
       .format = pCreateInfo->format,
       .type = pCreateInfo->imageType,
-      .tiling = pCreateInfo->tiling,
+      /* The shadow images are our own allocations: query the properties for
+       * optimal tiling even when the parent is an imported DRM-format-
+       * modifier image, which cannot hold the shadow images anyway.
+       */
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
    };
    VkImageFormatProperties2 properties = {};
    panvk_GetPhysicalDeviceImageFormatProperties2(
@@ -783,6 +790,27 @@ create_ms_images(struct panvk_device *dev, struct panvk_image *img,
    assert(img->vk.create_flags &
           VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT);
    drop_ms2ss_flag(&ms_img_info, &ms_flags2_info);
+
+   /* The imported (AHB/ANB) allocation has a fixed size and cannot grow the
+   * shadow images, so they must not be appended to it. Create them now and
+   * bind them to their own memory when the parent is bound. Non-imported
+   * images keep the appended-to-the-allocation layout.
+   */
+   img->ms_mem_imported =
+      vk_image_is_android_hardware_buffer(&img->vk) ||
+      vk_image_is_android_native_buffer(&img->vk);
+
+   img->ms_imgs_created = true;
+
+   /* A shadow image is our own allocation: it must not inherit the parent's
+    * external-memory import (that would send panvk_CreateImage() down the
+    * gralloc path again, which needs an AHB of its own) nor its imported
+    * modifier. Strip the pNext chain and use optimal tiling.
+    */
+   if (img->ms_mem_imported) {
+      ms_img_info.pNext = NULL;
+      ms_img_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+   }
 
    for (uint32_t msaa_idx = 0; msaa_idx < ARRAY_SIZE(img->ms_imgs);
         ++msaa_idx) {
@@ -802,6 +830,61 @@ create_ms_images(struct panvk_device *dev, struct panvk_image *img,
       assert(res->vk.format == img->vk.format);
       assert(res->plane_count == img->plane_count);
    }
+}
+
+/* The AHB/ANB create paths return before the normal create path reaches
+ * create_ms_images(); they call this once their image is initialised.
+ */
+void
+panvk_create_ms_images_from_vk(struct panvk_device *dev,
+                               struct panvk_image *img,
+                               const VkImageCreateInfo *pCreateInfo,
+                               const VkAllocationCallbacks *pAllocator)
+{
+   create_ms_images(dev, img, pCreateInfo, pAllocator);
+}
+
+/* Allocate the memory for the shadow images of an imported (AHB/ANB) parent
+ * image. Called from the bind path, once, before the shadow images are bound.
+ * The base image's own requirements are not included: the imported allocation
+ * only covers the base image.
+ */
+static VkResult
+alloc_ms_images_mem(struct panvk_device *dev, struct panvk_image *image,
+                    const VkAllocationCallbacks *pAllocator)
+{
+   VkResult result = VK_SUCCESS;
+   VkMemoryRequirements2 reqs2;
+
+   assert(image->ms_mem_imported);
+
+   for (uint32_t i = 0; i < ARRAY_SIZE(image->ms_imgs); ++i) {
+      image->ms_mem[i] = VK_NULL_HANDLE;
+      if (image->ms_imgs[i] == VK_NULL_HANDLE)
+         continue;
+
+      VkImageMemoryRequirementsInfo2 reqs_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+         .image = image->ms_imgs[i],
+      };
+      panvk_GetImageMemoryRequirements2(panvk_device_to_handle(dev),
+                                        &reqs_info, &reqs2);
+
+      VkMemoryAllocateInfo alloc_info = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = reqs2.memoryRequirements.size,
+         .memoryTypeIndex = ffs(reqs2.memoryRequirements.memoryTypeBits) - 1,
+      };
+      result = dev->vk.dispatch_table.AllocateMemory(
+         panvk_device_to_handle(dev), &alloc_info, pAllocator,
+         &image->ms_mem[i]);
+      if (result != VK_SUCCESS) {
+         image->ms_mem[i] = VK_NULL_HANDLE;
+         return result;
+      }
+   }
+
+   return result;
 }
 
 /* See Vulkan spec, 35.4.3. Standard Sparse Image Block Shapes for details */
@@ -901,8 +984,14 @@ panvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
                                    panvk_image_get_sparse_size(image),
                                    VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
 
-   if (vk_image_create_flags(pCreateInfo) &
-       VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)
+   /* Imported (AHB/ANB) images take the deferred path: create_ms_images()
+    * runs from the deferred init once the real size is known, so it is not
+    * called here.
+    */
+   if ((vk_image_create_flags(pCreateInfo) &
+        VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) &&
+       !panvk_android_is_gralloc_image(pCreateInfo) &&
+       !wsi_common_is_swapchain_image(pCreateInfo))
       create_ms_images(dev, image, pCreateInfo, pAllocator);
 
    *pImage = panvk_image_to_handle(image);
@@ -931,6 +1020,11 @@ panvk_DestroyImage(VkDevice _device, VkImage _image,
    if (image->vk.create_flags &
        VK_IMAGE_CREATE_2_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) {
       for (uint32_t i = 0; i < ARRAY_SIZE(image->ms_imgs); ++i) {
+         if (image->ms_mem[i] != VK_NULL_HANDLE) {
+            device->vk.dispatch_table.FreeMemory(
+               _device, image->ms_mem[i], pAllocator);
+            image->ms_mem[i] = VK_NULL_HANDLE;
+         }
          panvk_DestroyImage(_device, image->ms_imgs[i], pAllocator);
       }
    }
@@ -1335,6 +1429,33 @@ static void
 bind_ms_images(struct panvk_device *dev, const VkBindImageMemoryInfo *bind_info)
 {
    VK_FROM_HANDLE(panvk_image, image, bind_info->image);
+
+   /* An imported (AHB/ANB) allocation cannot grow the shadow images: bind
+    * them to their own memory instead.
+    */
+   if (image->ms_mem_imported) {
+      if (!image->ms_mem_allocated) {
+         VkResult res = alloc_ms_images_mem(dev, image, &dev->vk.alloc);
+         assert(res == VK_SUCCESS);
+         image->ms_mem_allocated = true;
+      }
+
+      for (uint32_t i = 0; i < ARRAY_SIZE(image->ms_imgs); ++i) {
+         if (image->ms_imgs[i] == VK_NULL_HANDLE)
+            continue;
+
+         VkBindImageMemoryInfo sub_bind_info = {
+            .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+            .image = image->ms_imgs[i],
+            .memory = image->ms_mem[i],
+            .memoryOffset = 0,
+         };
+
+         ASSERTED const VkResult res = panvk_image_bind(dev, &sub_bind_info);
+         assert(res == VK_SUCCESS);
+      }
+      return;
+   }
 
    uint64_t total_size = 0;
    {
