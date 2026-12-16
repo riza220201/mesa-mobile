@@ -17,23 +17,30 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
 - Unity games run (Mobile Legends, PUBG Mobile), the launcher and the system UI
   render on it every day.
 - **It is not faster than the blob everywhere.** On a 181-shader Unity corpus it
-  averages **1.14×** the blob's frame time, with ~35/181 shaders faster than the
-  blob and 43 within 5 %. The varying-heavy classes now match or beat the blob
-  (the 49 class: 2.755 vs 2.756 ms, 147: 1.353 vs 1.339, 82: 1.373 vs 1.347;
-  113 0.89×, 150 0.80×, 152 0.85×), and as of the latest work so do the
-  texture-heavy ones (69 0.93×, 165 1.19×, 166 1.24×, from 1.6-1.65×). What is
-  left is the per-fragment SFU/trig class (~1.2×) and shaders whose cost is pure
-  ALU rather than messaging, so some in-game scenes are correspondingly slower.
-  Treat it as a working driver with a narrowed performance gap.
+  averages **1.13×** the blob's frame time, and the number is clock-independent
+  (the same arms measure 1.13× at both 962 MHz and 1.40 GHz, because both
+  drivers scale with the clock). The varying-heavy classes match or beat the
+  blob (49: 2.755 vs 2.756 ms, 147: 1.353 vs 1.339, 82: 1.373 vs 1.347; 113
+  0.90×, 150 0.80×, 152 0.85×), as do the texture-heavy ones (69 0.90×, 165
+  1.18×, 166 1.21×, from 1.6-1.65×), and the uniform-heavy mediump chains that
+  used to cost 1.6× are down to 1.3× (the preprocessor now reads any uniform
+  buffer, not just UBO 0). What is left is the per-fragment SFU/trig class
+  (~1.2×), very texture-heavy shaders (one replay with 19 texture messages is
+  1.67×), and the select chains inside those mediump shaders, so some in-game
+  scenes are correspondingly slower. Treat it as a working driver with a
+  narrowed performance gap.
 - Known holes: PanVK's MSRTSS on AHB images (VK-CTS `ahb_color` crashes), one
   D3D translation-layer title, and real MSRTT anti-aliasing resolve.
 
 ## What is patched
 
-On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `02adf474`):
+On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `35ed0bd0`):
 
 - **Valhall (v9) fragment compiler**: uniform-only preprocessing hoisted out of
-  the shader, 64-bit texture descriptors read from slot-aligned FAU positions,
+  the shader and evaluated once per uniform change on the CPU, reading whichever
+  uniform buffer the shader actually uses (the Unity-style blocks are UBO 1+, so
+  a pass that only read the default uniform storage left those chains in the
+  shader), 64-bit texture descriptors read from slot-aligned FAU positions,
   `TEX_DUAL` for same-coordinate pairs, `ATEST.discard` folding, COLLECT staging
   coalescing, f16 pack fusion, FAU push-range slot alignment, one varying
   message per packed slot run (a `LD_VAR_BUF` reads a whole 16-byte/32-bit or
@@ -64,7 +71,9 @@ On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `02adf474`):
   and 2 worse (two ALU-bound shadow samplers pay the converts they used to have
   folded away).
 - **kbase/JM**: pass pipelining and draw chaining, busy-BO release without
-  waiting for the frame, sample-0 writeback for MSRTT formats v9 cannot average.
+  waiting for the frame, sample-0 writeback for MSRTT formats v9 cannot average,
+  and the CPU counter-frequency read in 32-bit builds so PanVK exposes Vulkan
+  1.4 and its timestamp queries to 32-bit processes too.
 - **Fixes**: narrow ASTC decode on v9, PUBG's MSRTT anti-aliasing hang (with a
   driconf entry), plus the usual `PAN_MESA_DEBUG` / `debug.mesa.*` knobs.
 
