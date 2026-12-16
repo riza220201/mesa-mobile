@@ -38,12 +38,21 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
   variants this driver now handles). ASTC 392/444, the depth/stencil MSAA copy
   group 352/1,028 and the multisample storage group 2,706/7,858 all pass with 0
   failures.
-- Known holes: one D3D translation-layer title, and real MSRTT anti-aliasing
-  resolve.
+- **The advertised GL version is `OpenGL ES 3.1`, and that is deliberate.** ES
+  3.2 is only claimed when every extension the spec requires is present, and
+  this driver has no geometry or tessellation shader stage, so
+  `GL_OES_geometry_shader` is absent and the advertised version stays at 3.1
+  (the blob claims 3.2 because it does have those stages). Titles that hard-gate
+  on `ES 3.2+` therefore refuse to start here even where their rendering would
+  work; the version override (`debug.mesa.gles.version.override=3.2`) gets past
+  such a gate and is a diagnostic, not a supported configuration. Implementing
+  the v9 geometry stage is what would make the claim honest.
+- Known holes: ES-3.2-only titles (above), one D3D translation-layer title, and
+  real MSRTT anti-aliasing resolve.
 
 ## What is patched
 
-On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `4f58e81c`):
+On top of Mesa 27.0.0-devel (the tree in this repository):
 
 - **Valhall (v9) fragment compiler**: uniform-only preprocessing hoisted out of
   the shader and evaluated once per uniform change on the CPU, reading whichever
