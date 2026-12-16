@@ -12,6 +12,7 @@
 #include "pan_mod_conv_cso.h"
 #include "pan_blend_cso.h"
 #include "pan_earlyzs.h"
+#include "pan_gs.h"  /* PATCH: emulated geometry/tessellation stages */
 #include "pan_encoder.h"
 #include "pan_job.h"
 #include "pan_resource.h"
@@ -225,6 +226,26 @@ struct panfrost_context {
 
    struct pipe_viewport_state pipe_viewport;
    struct pipe_scissor_state scissor;
+
+   /* PATCH (pan_gs.h): gl_ViewportIndex from the emulated geometry stage needs the whole
+    * viewport array, not just the one the draw uses. */
+   struct pipe_viewport_state viewports[PIPE_MAX_VIEWPORTS];
+   struct pipe_scissor_state scissors[PIPE_MAX_VIEWPORTS];
+
+   /* PATCH: tessellation. The patch size the state tracker sets, the default levels, and the
+    * heap the tessellator allocates domain points from (one per context, reset per batch). */
+   unsigned char patch_vertices;
+   float default_outer_level[4];
+   float default_inner_level[2];
+   struct panfrost_bo *tess_heap;
+
+   /* PATCH (pan_gs.h): the per-draw parameters of the emulated stages, for their GS_PARAMS
+    * sysval. */
+   uint64_t emu_params[MESA_SHADER_STAGES];
+
+   /* PATCH: emulated geometry shaders can overflow a stream output buffer without the hardware
+    * telling us (the emulation writes the indices itself). */
+   uint64_t tf_prims_overflowed;
    struct pipe_blend_color blend_color;
    struct panfrost_zsa_state *depth_stencil;
    struct pipe_stencil_ref stencil_ref;
@@ -388,6 +409,14 @@ struct panfrost_fs_key {
 
    bool line_smooth;
 
+   /* PATCH: behind the emulated geometry/tessellation stages (pan_gs.h).
+    * emulated_producer: the varyings come from the emulation, so gl_Layer /
+    * gl_ViewportIndex move to the slots it writes them in;
+    * viewport_clip: gl_ViewportIndex needs a per-viewport discard.
+    */
+   bool emulated_producer;
+   bool viewport_clip;
+
    /* The VS varying layout determines how the FS is compiled (LD_VAR vs
     * LD_VAR_BUF and byte offsets). Include the full layout in the key so
     * the disk cache and in-memory variant cache correctly distinguish FS
@@ -405,12 +434,28 @@ struct panfrost_vs_key {
    /* Bit mask of varyings in the linked FS that use noperspective
     * interpolation, starting at VARYING_SLOT_VAR0 */
    uint32_t noperspective_varyings;
+
+   /* PATCH: with a geometry/tessellation stage the vertex shader hands clip
+    * space to the emulation instead of the viewport transform (pan_gs.h). */
+   bool keep_clip_space;
+};
+
+/* PATCH: keys for the emulated stages (pan_gs.h). */
+struct panfrost_gs_key {
+   uint32_t noperspective_varyings;
+};
+
+struct panfrost_tess_key {
+   /* Nothing yet: the tessellation stages are keyed by their own NIR. */
+   uint8_t _unused;
 };
 
 struct panfrost_shader_key {
    union {
       struct panfrost_vs_key vs;
       struct panfrost_fs_key fs;
+      struct panfrost_gs_key gs;
+      struct panfrost_tess_key tess;
    };
 };
 
@@ -466,6 +511,19 @@ struct panfrost_uncompiled_shader {
    /* On fragments shaders, bit mask of varyings using noprespective
     * interpolation, starting at VARYING_SLOT_VAR0 */
    uint32_t noperspective_varyings;
+
+   /* PATCH: the emulated geometry/tessellation stages (pan_gs.h). */
+   struct pan_gs_info gs;
+   struct {
+      enum tess_primitive_mode prim;
+      enum gl_tess_spacing spacing;
+      bool ccw, point_mode;
+      /* Tess control only. */
+      unsigned vertices_out;
+      uint64_t per_vertex_outputs;
+      unsigned nr_patch_outputs;
+      unsigned output_stride;
+   } tess;
 
    /* If gl_FragColor was lowered, we need to optimize the stores later */
    bool fragcolor_lowered;

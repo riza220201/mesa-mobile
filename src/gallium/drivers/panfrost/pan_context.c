@@ -464,10 +464,15 @@ panfrost_set_viewport_states(struct pipe_context *pipe, unsigned start_slot,
 {
    struct panfrost_context *ctx = pan_context(pipe);
 
-   assert(start_slot == 0);
-   assert(num_viewports == 1);
+   /* PATCH (pan_gs.h): the emulated geometry stage can pick a viewport per primitive through
+    * gl_ViewportIndex, so keep the whole array. Draws that predate this change only ever set
+    * slot 0. */
+   for (unsigned i = 0; i < num_viewports; i++) {
+      if (start_slot + i < ARRAY_SIZE(ctx->viewports))
+         ctx->viewports[start_slot + i] = viewports[i];
+   }
 
-   ctx->pipe_viewport = *viewports;
+   ctx->pipe_viewport = ctx->viewports[0];
    ctx->dirty |= PAN_DIRTY_VIEWPORT;
 }
 
@@ -478,10 +483,12 @@ panfrost_set_scissor_states(struct pipe_context *pipe, unsigned start_slot,
 {
    struct panfrost_context *ctx = pan_context(pipe);
 
-   assert(start_slot == 0);
-   assert(num_scissors == 1);
+   for (unsigned i = 0; i < num_scissors; i++) {
+      if (start_slot + i < ARRAY_SIZE(ctx->scissors))
+         ctx->scissors[start_slot + i] = scissors[i];
+   }
 
-   ctx->scissor = *scissors;
+   ctx->scissor = ctx->scissors[0];
    ctx->dirty |= PAN_DIRTY_SCISSOR;
 }
 
@@ -892,6 +899,27 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
    return true;
 }
 
+/* PATCH (pan_gs.h): tessellation state. The patch size and the default levels are read when the
+ * tess control/eval emulation prepares a draw; the state tracker sets them per pipeline. */
+static void
+panfrost_set_patch_vertices(struct pipe_context *pipe, uint8_t patch_vertices)
+{
+   pan_context(pipe)->patch_vertices = patch_vertices;
+}
+
+static void
+panfrost_set_tess_state(struct pipe_context *pipe,
+                        const float default_outer_level[4],
+                        const float default_inner_level[2])
+{
+   struct panfrost_context *ctx = pan_context(pipe);
+
+   memcpy(ctx->default_outer_level, default_outer_level,
+          sizeof(ctx->default_outer_level));
+   memcpy(ctx->default_inner_level, default_inner_level,
+          sizeof(ctx->default_inner_level));
+}
+
 /*
  * Check the render condition for software condition rendering.
  *
@@ -1146,6 +1174,8 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    gallium->set_viewport_states = panfrost_set_viewport_states;
    gallium->set_scissor_states = panfrost_set_scissor_states;
+   gallium->set_patch_vertices = panfrost_set_patch_vertices;  /* PATCH: emulated tessellation */
+   gallium->set_tess_state = panfrost_set_tess_state;
    gallium->set_polygon_stipple = panfrost_set_polygon_stipple;
    gallium->set_active_query_state = panfrost_set_active_query_state;
    gallium->render_condition = panfrost_render_condition;

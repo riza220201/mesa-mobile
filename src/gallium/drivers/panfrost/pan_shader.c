@@ -18,6 +18,7 @@
 #include "pan_compiler.h"
 #include "pan_nir.h"
 #include "pan_trace.h"
+#include "poly/nir/poly_nir.h"  /* PATCH: emulated geometry/tessellation stages */
 #include "compiler/bifrost/bifrost_compile.h"
 #include "panfrost/compiler/midgard/midgard_quirks.h"
 #include "shader_enums.h"
@@ -92,6 +93,86 @@ lower_sample_mask_writes(nir_builder *b, nir_intrinsic_instr *intrin,
    return true;
 }
 
+/* PATCH (pan_gs.h): the fragment shader's gl_Layer / gl_ViewportIndex come from the two slots the
+ * emulation writes them in. */
+static bool
+panfrost_move_emulated_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input &&
+       intr->intrinsic != nir_intrinsic_load_interpolated_input)
+      return false;
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location == VARYING_SLOT_VIEWPORT)
+      sem.location = PAN_GS_VIEWPORT_SLOT;
+   else if (sem.location == VARYING_SLOT_LAYER)
+      sem.location = PAN_GS_LAYER_SLOT;
+   else
+      return false;
+
+   nir_intrinsic_set_io_semantics(intr, sem);
+   b->shader->info.inputs_read |= BITFIELD64_BIT(sem.location);
+   return true;
+}
+
+/* The input index a load of this slot already uses, or a new one: two indices for one slot would
+ * leave one of them without a descriptor. */
+static unsigned
+panfrost_input_base(nir_shader *nir, gl_varying_slot slot)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic == nir_intrinsic_load_input ||
+                 intr->intrinsic == nir_intrinsic_load_interpolated_input) &&
+                nir_intrinsic_io_semantics(intr).location == slot)
+               return nir_intrinsic_base(intr);
+         }
+      }
+   }
+
+   return nir->num_inputs++;
+}
+
+/* gl_ViewportIndex from the emulation: the tiler has one scissor for every viewport, so the
+ * fragment shader discards outside the rectangle of the viewport its primitive picked. The index
+ * arrives as a flat varying, the rectangles ({min x, min y, max x, max y} in pixels, max exclusive)
+ * from a table the draw path points the GS_PARAMS sysval at. */
+static bool
+panfrost_lower_viewport_clip_fs(nir_shader *nir)
+{
+   const unsigned base = panfrost_input_base(nir, PAN_GS_VIEWPORT_SLOT);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *idx = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0), .base = base,
+                                 .dest_type = nir_type_int32,
+                                 .io_semantics.location = PAN_GS_VIEWPORT_SLOT,
+                                 .io_semantics.num_slots = 1);
+   nir->info.inputs_read |= BITFIELD64_BIT(PAN_GS_VIEWPORT_SLOT);
+   idx = nir_umin(&b, idx, nir_imm_int(&b, PAN_GS_MAX_VIEWPORTS - 1));
+
+   nir_def *rect = nir_iadd(&b, nir_load_geometry_param_buffer_poly(&b),
+                            nir_u2u64(&b, nir_imul_imm(&b, idx, 16)));
+   nir_def *r[4];
+   for (unsigned i = 0; i < 4; i++)
+      r[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, rect, i * 4), .align_mul = 4);
+
+   nir_def *pos = nir_load_frag_coord(&b);
+   nir_def *x = nir_channel(&b, pos, 0), *y = nir_channel(&b, pos, 1);
+   nir_def *out = nir_ior(&b, nir_ior(&b, nir_flt(&b, x, r[0]), nir_flt(&b, y, r[1])),
+                          nir_ior(&b, nir_fge(&b, x, r[2]), nir_fge(&b, y, r[3])));
+   nir_discard_if(&b, out);
+
+   /* Or forward pixel kill lets a later primitive remove this one's pixels before the discard. */
+   nir->info.fs.uses_discard = true;
+
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
 static void
 panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
                         struct util_debug_callback *dbg,
@@ -104,6 +185,35 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
    struct panfrost_device *dev = pan_device(&screen->base);
 
    nir_shader *s = nir_shader_clone(NULL, ir);
+
+   /* PATCH (pan_gs.h): the emulated geometry and tessellation stages. Each is lowered to the
+    * compute shader that actually runs, before the generic compile path sees it. */
+   if (s->info.stage == MESA_SHADER_TESS_CTRL) {
+      /* One workgroup per patch, one invocation per output vertex. */
+      const unsigned local_size = MAX2(s->info.tess.tcs_vertices_out, 1);
+      NIR_PASS(_, s, pan_nir_lower_tcs_inputs);
+      NIR_PASS(_, s, poly_nir_lower_tcs, false);
+      s->info.stage = MESA_SHADER_COMPUTE;
+      memset(&s->info.cs, 0, sizeof(s->info.cs));
+      s->info.workgroup_size[0] = local_size;
+      s->info.workgroup_size[1] = 1;
+      s->info.workgroup_size[2] = 1;
+      s->info.workgroup_size_variable = false;
+      s->info.outputs_written = 0;
+      s->info.inputs_read = 0;
+   }
+
+   if (s->info.stage == MESA_SHADER_TESS_EVAL) {
+      /* Once per tessellator index, as a point-in, point-out geometry shader. */
+      NIR_PASS(_, s, poly_nir_lower_tes, false);
+      pan_nir_tes_to_gs(s);
+   }
+
+   if (s->info.stage == MESA_SHADER_GEOMETRY) {
+      struct pan_gs_info gs;
+      pan_gs_gather_info(s, &gs);
+      NIR_PASS(_, s, pan_nir_lower_gs, &gs, key->gs.noperspective_varyings);
+   }
 
    /* While graphics shaders are preprocessed at CSO create time, compute
     * kernels are not preprocessed until they're cloned since the driver does
@@ -153,6 +263,17 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
          NIR_PASS(_, s, nir_lower_clip_fs, key->fs.clip_plane_enable,
                   false, true);
       }
+
+      /* PATCH (pan_gs.h): behind the emulation gl_Layer and gl_ViewportIndex ride in two slots
+       * the emulation writes, and gl_ViewportIndex needs a per-viewport discard because the
+       * tiler has one scissor for all of them. */
+      if (key->fs.emulated_producer) {
+         NIR_PASS(_, s, nir_shader_intrinsics_pass, panfrost_move_emulated_inputs,
+                  nir_metadata_control_flow, NULL);
+      }
+
+      if (key->fs.viewport_clip)
+         NIR_PASS(_, s, panfrost_lower_viewport_clip_fs);
 
       if (key->fs.line_smooth) {
          NIR_PASS(_, s, nir_lower_poly_line_smooth, true, 16);
@@ -306,7 +427,27 @@ panfrost_build_vs_key(struct panfrost_context *ctx,
    struct panfrost_uncompiled_shader *fs = ctx->uncompiled[MESA_SHADER_FRAGMENT];
 
    assert(fs != NULL && "too early");
+
+   /* PATCH (pan_gs.h): with a geometry or tessellation stage the vertex shader feeds the
+    * emulation, which does the viewport transform and noperspective itself. */
+   if (ctx->uncompiled[MESA_SHADER_GEOMETRY] ||
+       ctx->uncompiled[MESA_SHADER_TESS_CTRL] ||
+       uncompiled->nir->info.next_stage == MESA_SHADER_GEOMETRY ||
+       uncompiled->nir->info.next_stage == MESA_SHADER_TESS_CTRL) {
+      key->keep_clip_space = true;
+      return;
+   }
+
    key->noperspective_varyings = fs->noperspective_varyings;
+}
+
+static void
+panfrost_build_gs_key(struct panfrost_context *ctx, struct panfrost_gs_key *key)
+{
+   struct panfrost_uncompiled_shader *fs = ctx->uncompiled[MESA_SHADER_FRAGMENT];
+
+   if (fs)
+      key->noperspective_varyings = fs->noperspective_varyings;
 }
 
 static void
@@ -334,11 +475,23 @@ panfrost_build_fs_key(struct panfrost_context *ctx,
    if (rast) {
       key->clip_plane_enable = rast->clip_plane_enable;
 
+      /* PATCH (pan_gs.h): the last emulated stage decides cull distances and the viewport
+       * discard, and its varyings replace the VS layout. */
+      struct panfrost_uncompiled_shader *gs = ctx->uncompiled[MESA_SHADER_GEOMETRY];
+      if (!gs)
+         gs = ctx->uncompiled[MESA_SHADER_TESS_EVAL];
+      if (gs) {
+         key->emulated_producer = true;
+         key->viewport_clip = gs->gs.writes_viewport;
+      }
+
       if (u_reduced_prim(ctx->active_prim) == MESA_PRIM_LINES)
          key->line_smooth = rast->line_smooth;
    }
 
-   if (!key->clip_plane_enable)
+   /* Behind the emulation the varyings come from its own layout, which the fragment shader reads
+    * through attribute descriptors. */
+   if (!key->clip_plane_enable && !key->emulated_producer)
       key->vs_varying_layout = uncompiled->vs_varying_layout;
 
    if (dev->arch <= 5) {
@@ -369,6 +522,10 @@ panfrost_build_key(struct panfrost_context *ctx,
       break;
    case MESA_SHADER_FRAGMENT:
       panfrost_build_fs_key(ctx, &key->fs, uncompiled);
+      break;
+   case MESA_SHADER_GEOMETRY:
+   case MESA_SHADER_TESS_EVAL:
+      panfrost_build_gs_key(ctx, &key->gs);
       break;
    default:
       break;
@@ -471,6 +628,52 @@ panfrost_bind_fs_state(struct pipe_context *pctx, void *hwcso)
    /* Vertex shaders are linked with fragment shaders */
    struct panfrost_context *ctx = pan_context(pctx);
    panfrost_update_shader_variant(ctx, MESA_SHADER_VERTEX);
+   panfrost_update_shader_variant(ctx, MESA_SHADER_GEOMETRY);
+   panfrost_update_shader_variant(ctx, MESA_SHADER_TESS_EVAL);
+}
+
+/* PATCH (pan_gs.h): a stage the vertex shader feeds, or the last one before the fragment shader:
+ * both of those re-key, so drop the variants that depended on them. */
+static void
+panfrost_bind_emulated_stage(struct pipe_context *pctx, void *hwcso,
+                             mesa_shader_stage stage)
+{
+   panfrost_bind_shader_state(pctx, hwcso, stage);
+
+   struct panfrost_context *ctx = pan_context(pctx);
+   ctx->prog[MESA_SHADER_VERTEX] = NULL;
+   ctx->dirty_shader[MESA_SHADER_VERTEX] |= PAN_DIRTY_STAGE_SHADER;
+   panfrost_update_shader_variant(ctx, MESA_SHADER_VERTEX);
+   ctx->prog[MESA_SHADER_FRAGMENT] = NULL;
+   ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
+   panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
+}
+
+static void
+panfrost_bind_tcs_state(struct pipe_context *pctx, void *hwcso)
+{
+   panfrost_bind_emulated_stage(pctx, hwcso, MESA_SHADER_TESS_CTRL);
+}
+
+static void
+panfrost_bind_tes_state(struct pipe_context *pctx, void *hwcso)
+{
+   panfrost_bind_emulated_stage(pctx, hwcso, MESA_SHADER_TESS_EVAL);
+}
+
+static void
+panfrost_bind_gs_state(struct pipe_context *pctx, void *hwcso)
+{
+   panfrost_bind_shader_state(pctx, hwcso, MESA_SHADER_GEOMETRY);
+
+   /* The vertex shader keeps clip space for it and the fragment shader reads its layout. */
+   struct panfrost_context *ctx = pan_context(pctx);
+   ctx->prog[MESA_SHADER_VERTEX] = NULL;
+   ctx->dirty_shader[MESA_SHADER_VERTEX] |= PAN_DIRTY_STAGE_SHADER;
+   panfrost_update_shader_variant(ctx, MESA_SHADER_VERTEX);
+   ctx->prog[MESA_SHADER_FRAGMENT] = NULL;
+   ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
+   panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
 }
 
 static unsigned
@@ -603,6 +806,26 @@ panfrost_create_shader_state(struct pipe_context *pctx,
 
       if (nir->info.fs.accesses_pixel_local_storage)
          NIR_PASS(_, nir, panfrost_nir_lower_pls, pan_screen(pctx->screen));
+   }
+
+   /* PATCH (pan_gs.h): what the draw path needs to know about the emulated stages. */
+   if (nir->info.stage == MESA_SHADER_GEOMETRY ||
+       nir->info.stage == MESA_SHADER_TESS_EVAL)
+      pan_gs_gather_info(nir, &so->gs);
+
+   if (nir->info.stage == MESA_SHADER_TESS_CTRL ||
+       nir->info.stage == MESA_SHADER_TESS_EVAL) {
+      so->tess.prim = nir->info.tess._primitive_mode;
+      so->tess.spacing = nir->info.tess.spacing;
+      so->tess.ccw = nir->info.tess.ccw;
+      so->tess.point_mode = nir->info.tess.point_mode;
+   }
+
+   if (nir->info.stage == MESA_SHADER_TESS_CTRL) {
+      so->tess.vertices_out = nir->info.tess.tcs_vertices_out;
+      so->tess.per_vertex_outputs = poly_tcs_per_vertex_outputs(nir);
+      so->tess.nr_patch_outputs = util_last_bit(nir->info.patch_outputs_written);
+      so->tess.output_stride = poly_tcs_output_stride(nir);
    }
 
    if (nir->info.stage == MESA_SHADER_VERTEX) {
@@ -775,6 +998,20 @@ panfrost_shader_context_init(struct pipe_context *pctx)
    pctx->create_fs_state = panfrost_create_shader_state;
    pctx->delete_fs_state = panfrost_delete_shader_state;
    pctx->bind_fs_state = panfrost_bind_fs_state;
+
+   /* PATCH (pan_gs.h): the emulated stages are ordinary CSOs here; the draw path runs them as
+    * compute jobs. */
+   pctx->create_gs_state = panfrost_create_shader_state;
+   pctx->delete_gs_state = panfrost_delete_shader_state;
+   pctx->bind_gs_state = panfrost_bind_gs_state;
+
+   pctx->create_tcs_state = panfrost_create_shader_state;
+   pctx->delete_tcs_state = panfrost_delete_shader_state;
+   pctx->bind_tcs_state = panfrost_bind_tcs_state;
+
+   pctx->create_tes_state = panfrost_create_shader_state;
+   pctx->delete_tes_state = panfrost_delete_shader_state;
+   pctx->bind_tes_state = panfrost_bind_tes_state;
 
    pctx->link_shader = panfrost_link_shader;
 

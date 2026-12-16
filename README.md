@@ -40,13 +40,26 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
   failures.
 - **The advertised GL version is `OpenGL ES 3.1`, and that is deliberate.** ES
   3.2 is only claimed when every extension the spec requires is present, and
-  this driver has no geometry or tessellation shader stage, so
+  this driver does not yet run a geometry or tessellation shader, so
   `GL_OES_geometry_shader` is absent and the advertised version stays at 3.1
   (the blob claims 3.2 because it does have those stages). Titles that hard-gate
   on `ES 3.2+` therefore refuse to start here even where their rendering would
   work; the version override (`debug.mesa.gles.version.override=3.2`) gets past
-  such a gate and is a diagnostic, not a supported configuration. Implementing
-  the v9 geometry stage is what would make the claim honest.
+  such a gate and is a diagnostic, not a supported configuration.
+- **ES 3.2 is in progress, and the honest route is a compute emulation.** This
+  GPU has no geometry or tessellation job: on Valhall a geometry shader is a
+  compute job that runs between the vertex and tiler jobs, which is how PanVK
+  already implements both stages here (verified on the device: a point
+  geometry shader through the emulation and a `gl_Layer` write into a layered
+  target both produce correct pixels, and so does a
+  vertex→tess-control→tess-eval→fragment patch). The shader compiler and the
+  stage plumbing for the GL frontend are in this tree, including the
+  per-viewport discard `gl_ViewportIndex` needs, but the draw path that would
+  run those compute jobs is not written yet, so the caps stay behind
+  `PAN_GL_EMULATED_STAGES` (off by default) and the driver keeps advertising
+  3.1. With the knob on the driver reports ES 3.2 and GLSL ES 3.20, which is
+  how the compiler side was verified; it is not a supported configuration until
+  the draw path exists.
 - Known holes: ES-3.2-only titles (above), one D3D translation-layer title, and
   real MSRTT anti-aliasing resolve.
 
@@ -104,6 +117,20 @@ On top of Mesa 27.0.0-devel (the tree in this repository):
   waiting for the frame, sample-0 writeback for MSRTT formats v9 cannot average,
   and the CPU counter-frequency read in 32-bit builds so PanVK exposes Vulkan
   1.4 and its timestamp queries to 32-bit processes too.
+- **GL geometry and tessellation, emulated as compute**: the Valhall job set has no
+  geometry or tessellation stage, so both are expressed the way PanVK does it,
+  through the shared libpoly lowering: the tess control shader becomes a compute
+  job with one workgroup per patch and one invocation per output vertex, the
+  tessellator runs as GPU kernels and the tess eval shader becomes a point-in,
+  point-out geometry shader, and a geometry shader becomes one compute job
+  between the vertex and tiler jobs. The frontend side is in place (`pan_gs.h`,
+  the NIR lowering, the stage keys and CSOs, `gl_Layer`/`gl_ViewportIndex` moved
+  into slots the emulation writes, a per-viewport fragment discard because the
+  tiler has one scissor for every viewport, and real viewport/scissor arrays).
+  The draw path that runs the jobs is not in yet, and it has one open question:
+  this generation of the hardware has no `ATTRIBUTE_BUFFER` descriptor, its
+  varying records live in the vertex job's own allocation, so the emulation's
+  buffers have to reach the tiler another way.
 - **Fixes**: narrow ASTC decode on v9, PUBG's MSRTT anti-aliasing hang (with a
   driconf entry), plus the usual `PAN_MESA_DEBUG` / `debug.mesa.*` knobs.
 

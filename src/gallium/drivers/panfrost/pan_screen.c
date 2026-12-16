@@ -46,6 +46,10 @@
 
 #define DEFAULT_MAX_AFBC_PACKING_RATIO 90
 
+/* PATCH: the emulated GL geometry/tessellation stages (pan_gs.h). Off until their draw path
+ * exists; see the shader-cap switch below. */
+DEBUG_GET_ONCE_BOOL_OPTION(pan_gl_emulated_stages, "PAN_GL_EMULATED_STAGES", false)
+
 #if DETECT_OS_ANDROID
 /* PAN_ANDROID_BCN=1 (debug.mesa.pan.android.bcn=1) re-enables the desktop
  * block-compressed formats on Android; see panfrost_is_format_supported(). */
@@ -595,6 +599,22 @@ panfrost_init_shader_caps(struct panfrost_screen *screen)
       case MESA_SHADER_FRAGMENT:
       case MESA_SHADER_COMPUTE:
          break;
+      case MESA_SHADER_GEOMETRY:
+      case MESA_SHADER_TESS_CTRL:
+      case MESA_SHADER_TESS_EVAL:
+         /* PATCH: no hardware stage on Valhall either (the v9 genxml has no Geometry job type),
+          * so these are meant to run as compute jobs around the draw, the way libpoly does it for
+          * PanVK (panvk_vX_shader.c's MESA_SHADER_GEOMETRY case).
+          *
+          * 🔴 These caps are what make st_extensions.c set OES_geometry_shader /
+          * OES_tessellation_shader and therefore make ver_3_2 in version.c true. The draw path
+          * does NOT exist yet (v9 has no ATTRIBUTE_BUFFER; see RESUME session 30), so reporting
+          * them would advertise ES 3.2 on a driver that cannot shade a geometry primitive. Kept
+          * behind PAN_GL_EMULATED_STAGES, off by default, until the draw path lands: a stage
+          * that cannot run must not be advertised. */
+         if (!debug_get_option_pan_gl_emulated_stages())
+            continue;
+         break;
       default:
          continue;
       }
@@ -934,6 +954,24 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
        * arb-provoking-vertex-render.
        */
       modes &= ~BITFIELD_BIT(MESA_PRIM_QUADS);
+   }
+
+   /* PATCH: adjacency and patches only reach the geometry/tessellation emulation, which assembles
+    * its inputs itself, so they are legal regardless of architecture. The limits are the ones
+    * libpoly's emulation can serve (pan_gs.h): everything the emulation assembles is a slice of
+    * max_verts output vertices per invocation. */
+   if (dev->arch >= 9) {
+      modes |= BITFIELD_BIT(MESA_PRIM_PATCHES) |
+               BITFIELD_BIT(MESA_PRIM_LINES_ADJACENCY) |
+               BITFIELD_BIT(MESA_PRIM_LINE_STRIP_ADJACENCY) |
+               BITFIELD_BIT(MESA_PRIM_TRIANGLES_ADJACENCY) |
+               BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP_ADJACENCY);
+
+      caps->max_geometry_output_vertices = 256;
+      caps->max_geometry_total_output_components = 1024;
+      caps->max_gs_invocations = 32;
+      caps->max_vertex_streams = 1;
+      caps->max_shader_patch_varyings = 30;
    }
 
    caps->supported_prim_modes =
