@@ -290,8 +290,9 @@ pan_preproc_op_eval(const struct pan_preproc *pp,
 }
 
 void
-pan_preproc_eval(const struct pan_preproc *pp, const uint8_t *ubo0,
-                 size_t ubo0_size, uint32_t *fau)
+pan_preproc_eval(const struct pan_preproc *pp,
+                 const uint8_t *const ubos[], const size_t ubo_sizes[],
+                 unsigned nr_ubos, uint32_t *fau)
 {
    uint32_t vals[PAN_MAX_PREPROC_INPUTS + PAN_MAX_PREPROC_CONSTS +
                  PAN_MAX_PREPROC_OPS];
@@ -299,14 +300,18 @@ pan_preproc_eval(const struct pan_preproc *pp, const uint8_t *ubo0,
    for (unsigned i = 0; i < pp->nr_inputs; ++i) {
       uint32_t v = 0;
 
-      if (ubo0 && (pp->input_offs[i] + (BITSET_TEST(pp->input_16, i) ? 2 : 4))
-                  <= ubo0_size) {
+      unsigned ubo = pp->input_ubo[i];
+      const uint8_t *storage = ubo < nr_ubos ? ubos[ubo] : NULL;
+
+      if (storage &&
+          (pp->input_offs[i] + (BITSET_TEST(pp->input_16, i) ? 2 : 4))
+          <= ubo_sizes[ubo]) {
          if (BITSET_TEST(pp->input_16, i)) {
             uint16_t h;
-            memcpy(&h, ubo0 + pp->input_offs[i], 2);
+            memcpy(&h, storage + pp->input_offs[i], 2);
             v = h;
          } else {
-            memcpy(&v, ubo0 + pp->input_offs[i], 4);
+            memcpy(&v, storage + pp->input_offs[i], 4);
          }
       }
 

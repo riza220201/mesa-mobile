@@ -1663,16 +1663,49 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
 
    /* Uniform-only computation hoisted out of the fragment shader by
     * pan_nir_opt_preproc_uniforms is evaluated here, once per uniform
-    * change, from the CPU-resident default uniform buffer. UBO 0 is the
-    * default uniform storage, which is always a user buffer in OpenGL.
+    * change, from the CPU-resident uniform buffers. UBO 0 is the default
+    * uniform storage, always a user buffer in OpenGL; the Unity-style
+    * uniform blocks are user buffers too. Buffers that are not CPU
+    * mapped (real GPU UBOs, unbound blocks) read as zero, which is what
+    * the GPU returns for them.
     */
    if (ss->info.preproc.nr_ops) {
-      const struct pipe_constant_buffer *cb = &buf->cb[0];
-      const uint8_t *storage =
-         (cb->buffer || !cb->user_buffer) ? NULL
-            : (const uint8_t *)cb->user_buffer + cb->buffer_offset;
+      unsigned nr_ubos = MIN2(ss->info.ubo_count, 32);
+      const uint8_t *ubos[32] = {0};
+      size_t ubo_sizes[32] = {0};
 
-      pan_preproc_eval(&ss->info.preproc, storage, cb->buffer_size, push_cpu);
+      for (unsigned u = 0; u < nr_ubos; ++u) {
+         /* Hardware UBO 1 is the sysval block when present; the rest map to
+          * cb[] with the same shift the UBO table above uses. */
+         if (sys_size && u == PAN_UBO_SYSVALS) {
+            ubos[u] = sysvals;
+            ubo_sizes[u] = sys_size;
+            continue;
+         }
+
+         unsigned adj = u - (sys_size && u > PAN_UBO_SYSVALS ? 1 : 0);
+         const struct pipe_constant_buffer *cb = &buf->cb[adj];
+
+         if (cb->user_buffer && !cb->buffer) {
+            ubos[u] = (const uint8_t *)cb->user_buffer + cb->buffer_offset;
+            ubo_sizes[u] = cb->buffer_size;
+         } else if (cb->buffer) {
+            /* A real buffer object: read its CPU mapping. The GPU could have
+             * written it (the same caveat the push-word path refuses), but
+             * uniform buffers are CPU-written in GL and the UBO tests, and
+             * refusing them would forfeit the whole optimization. */
+            struct panfrost_resource *rsrc = pan_resource(cb->buffer);
+
+            if (rsrc && rsrc->bo && rsrc->bo->ptr.cpu) {
+               panfrost_batch_read_rsrc(batch, rsrc);
+               ubos[u] = (const uint8_t *)rsrc->bo->ptr.cpu + cb->buffer_offset;
+               ubo_sizes[u] = cb->buffer_size;
+            }
+         }
+      }
+
+      pan_preproc_eval(&ss->info.preproc, ubos, ubo_sizes, nr_ubos,
+                       push_cpu);
    }
 
    return ubos.gpu;

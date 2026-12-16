@@ -190,10 +190,13 @@ intr_is_uniform_load(const nir_intrinsic_instr *intr)
       return false;
 
    /* On Valhall the UBO index is carried in a resource handle whose table
-    * is PAN_TABLE_UBO (= 0); on Bifrost and older it is a plain index. In
-    * both cases the index alone identifies the default uniform buffer.
+    * is PAN_TABLE_UBO (= 0); on Bifrost and older it is a plain index. Any
+    * uniform buffer works: the evaluator reads the same CPU-resident
+    * storage the GPU would (the cmdstream side passes the per-UBO pointers,
+    * defaulting to zeros for buffers it cannot read, which is what the GPU
+    * returns for an unbound block).
     */
-   if (pan_res_handle_get_index(nir_src_as_uint(intr->src[0])) != 0)
+   if (pan_res_handle_get_index(nir_src_as_uint(intr->src[0])) > UINT8_MAX)
       return false;
 
    unsigned bytes = intr->def.bit_size / 8;
@@ -215,6 +218,15 @@ intr_is_uniform_load(const nir_intrinsic_instr *intr)
 
 static bool
 def_is_uniform_only(struct preproc_ctx *ctx, const nir_def *def, unsigned depth);
+
+/* Dedup key for a uniform load: UBO index in the high bits, byte offset in
+ * the low 16 (offsets are already limited to UINT16_MAX by the check).
+ */
+static inline uintptr_t
+input_key(unsigned ubo, uint32_t off)
+{
+   return ((uintptr_t)ubo << 16) | off;
+}
 
 static bool
 alu_is_uniform_only(struct preproc_ctx *ctx, const nir_alu_instr *alu,
@@ -358,9 +370,11 @@ resolve_value(struct preproc_ctx *ctx, const nir_src *src, unsigned comp)
 
       unsigned bytes = load->def.bit_size / 8;
       uint32_t off = nir_src_as_uint(load->src[1]) + bytes * comp;
+      unsigned ubo = pan_res_handle_get_index(nir_src_as_uint(load->src[0]));
+      uintptr_t key = input_key(ubo, off);
 
       struct hash_entry *entry =
-         _mesa_hash_table_search(ctx->inputs, (void *)(uintptr_t)off);
+         _mesa_hash_table_search(ctx->inputs, (void *)key);
       if (entry)
          return (unsigned)(uintptr_t)entry->data;
 
@@ -372,10 +386,11 @@ resolve_value(struct preproc_ctx *ctx, const nir_src *src, unsigned comp)
       unsigned idx = ctx->pp->nr_inputs;
 
       ctx->pp->input_offs[ctx->pp->nr_inputs] = off;
+      ctx->pp->input_ubo[ctx->pp->nr_inputs] = ubo;
       if (load->def.bit_size == 16)
          BITSET_SET(ctx->pp->input_16, ctx->pp->nr_inputs);
       ctx->pp->nr_inputs++;
-      _mesa_hash_table_insert(ctx->inputs, (void *)(uintptr_t)off,
+      _mesa_hash_table_insert(ctx->inputs, (void *)key,
                               (void *)(uintptr_t)preproc_tag(
                                  PAN_PREPROC_TAG_INPUT, idx));
       return preproc_tag(PAN_PREPROC_TAG_INPUT, idx);

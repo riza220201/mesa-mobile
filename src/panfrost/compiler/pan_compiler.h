@@ -185,8 +185,13 @@ struct pan_preproc_op {
 };
 
 struct pan_preproc {
-   /* Byte offsets of the input words in the default uniform buffer */
+   /* Byte offsets of the input words, and which uniform buffer each input
+    * reads. UBO 0 is the default uniform storage; the Unity-style uniform
+    * blocks the corpus shaders read are higher indices and are drawn from
+    * the same CPU-resident user buffers at draw time.
+    */
    uint16_t input_offs[PAN_MAX_PREPROC_INPUTS];
+   uint8_t input_ubo[PAN_MAX_PREPROC_INPUTS];
    /* Which inputs are 16-bit (f16/i16 packed in the uniform storage) */
    BITSET_DECLARE(input_16, PAN_MAX_PREPROC_INPUTS);
    unsigned nr_inputs;
@@ -307,12 +312,15 @@ unsigned pan_lookup_pushed_ubo(const struct pan_fau_layout *fau,
 int pan_lookup_pushed_imm(const struct pan_fau_layout *fau, uint32_t imm);
 
 /* Evaluate a preprocessed uniform program on the CPU. Reads input words from
- * the default uniform buffer (UBO 0, as mapped on the CPU) and writes the
- * results into the FAU push block at PAN_PREPROC_FAU_BASE + i. If ubo0 is
- * NULL or an input is out of bounds, the input reads as zero.
+ * the uniform buffers the inputs read (as mapped on the CPU; ubos[i] is the
+ * storage of hardware UBO i) and writes the results into the FAU push block
+ * at PAN_PREPROC_FAU_BASE + i. If an input's buffer is NULL or the read is
+ * out of bounds, the input reads as zero (what the GPU returns for an
+ * unbound block).
  */
-void pan_preproc_eval(const struct pan_preproc *pp, const uint8_t *ubo0,
-                      size_t ubo0_size, uint32_t *fau);
+void pan_preproc_eval(const struct pan_preproc *pp,
+                      const uint8_t *const ubos[], const size_t ubo_sizes[],
+                      unsigned nr_ubos, uint32_t *fau);
 
 enum pan_varying_section {
    PAN_VARYING_SECTION_POSITION,
