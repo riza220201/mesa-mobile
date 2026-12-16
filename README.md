@@ -24,17 +24,26 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
   0.90×, 150 0.80×, 152 0.85×), as do the texture-heavy ones (69 0.90×, 165
   1.18×, 166 1.21×, from 1.6-1.65×), and the uniform-heavy mediump chains that
   used to cost 1.6× are down to 1.3× (the preprocessor now reads any uniform
-  buffer, not just UBO 0). What is left is the per-fragment SFU/trig class
-  (~1.2×), very texture-heavy shaders (one replay with 19 texture messages is
+  buffer, not just UBO 0). What is left is a transcendental-heavy class (~1.2×,
+  where the cost is in its varying loads and lighting chain rather than in the
+  transcendental instructions, which are already single SFU ops), very
+  texture-heavy shaders (one replay with 19 texture messages is
   1.67×), and the select chains inside those mediump shaders, so some in-game
   scenes are correspondingly slower. Treat it as a working driver with a
   narrowed performance gap.
-- Known holes: PanVK's MSRTSS on AHB images (VK-CTS `ahb_color` crashes), one
-  D3D translation-layer title, and real MSRTT anti-aliasing resolve.
+- PanVK's MSRTSS on AHB images is fixed: the whole 4,288-case VK-CTS
+  `multisampled_render_to_single_sampled` group is **2,200 pass, 0 crash,
+  2,088 not-supported**, and every `ahb_color` case passes (the r54p1 blob
+  crashes none but passes only 64 of those 128, because it refuses the 16x
+  variants this driver now handles). ASTC 392/444, the depth/stencil MSAA copy
+  group 352/1,028 and the multisample storage group 2,706/7,858 all pass with 0
+  failures.
+- Known holes: one D3D translation-layer title, and real MSRTT anti-aliasing
+  resolve.
 
 ## What is patched
 
-On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `35ed0bd0`):
+On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `4f58e81c`):
 
 - **Valhall (v9) fragment compiler**: uniform-only preprocessing hoisted out of
   the shader and evaluated once per uniform change on the CPU, reading whichever
@@ -58,6 +67,18 @@ On top of Mesa 27.0.0-devel (fork branch `mm/p0-27`, base commit `35ed0bd0`):
   The pass has to run after the instruction scheduler: a retrieve and a store
   share no dataflow edge, so the scheduler will otherwise swap them and the
   retrieve interpolates from a position nobody stored.
+- **PanVK MSRTSS on imported images**: `VK_EXT_multisampled_render_to_single_sampled`
+  renders into a real N-sample shadow image per sample count, and that memory is
+  normally appended to the image's own allocation. An imported AHardwareBuffer
+  (or other external dma-buf) allocation has a fixed size and cannot grow it,
+  and the deferred import path returned before the shadow images were created at
+  all, so a render pass on such an image dereferenced a null image view. The
+  shadow images are now created at deferred-init time and, for imported images,
+  backed by their own `VkDeviceMemory` (allocated when the image is bound, bound
+  per shadow image, freed with the image); their create info drops the import's
+  external-memory chain and uses optimal tiling, and the sample-count query runs
+  at optimal tiling because a DRM-format-modifier query reports only 1x and
+  would silently drop every shadow image.
 - **Texture destination width**: a `mediump` sampler's value may be computed at
   16 bits, and the colour conversion pass now only ever *narrows* a texture —
   folding a widening conversion into a load is a win (the convert disappears),
