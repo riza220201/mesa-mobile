@@ -47,19 +47,28 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
   work; the version override (`debug.mesa.gles.version.override=3.2`) gets past
   such a gate and is a diagnostic, not a supported configuration.
 - **ES 3.2 is in progress, and the honest route is a compute emulation.** This
-  GPU has no geometry or tessellation job: on Valhall a geometry shader is a
-  compute job that runs between the vertex and tiler jobs, which is how PanVK
-  already implements both stages here (verified on the device: a point
-  geometry shader through the emulation and a `gl_Layer` write into a layered
-  target both produce correct pixels, and so does a
-  vertex→tess-control→tess-eval→fragment patch). The shader compiler and the
-  stage plumbing for the GL frontend are in this tree, including the
-  per-viewport discard `gl_ViewportIndex` needs, but the draw path that would
-  run those compute jobs is not written yet, so the caps stay behind
-  `PAN_GL_EMULATED_STAGES` (off by default) and the driver keeps advertising
-  3.1. With the knob on the driver reports ES 3.2 and GLSL ES 3.20, which is
-  how the compiler side was verified; it is not a supported configuration until
-  the draw path exists.
+  GPU has no geometry or tessellation job, so both stages are expressed the way
+  PanVK does it, through the shared libpoly lowering: a geometry shader becomes
+  a compute job between the vertex and tiler jobs, and a tessellation control
+  shader a compute job with one workgroup per patch, after which the tessellator
+  runs as GPU kernels and the tessellation evaluation shader is shaded as the
+  draw's hardware vertex shader over the index buffer the tessellator wrote.
+  **The geometry shader draws**: through the emulation, 11 pixel-checked cases
+  (static and dynamic output topologies, VBO attributes, indexing, instancing,
+  divisor-1 attributes, invocations, line strips, mediump varyings) all match,
+  and dEQP's GLES 3.1 `geometry_shading` group is 188 pass / 23 fail / 22 skip
+  with 0 crashes, the failures being layered rendering and a few query and
+  transform-feedback corners. **Tessellation is built but not rendering yet**:
+  the whole chain runs on the device — software vertex job, control-shader job,
+  the three tessellator kernels, the prefix sum, and a real indexed indirect
+  vertex job whose index count comes out of the tessellator (39 indices for a
+  three-ring triangle patch, 96 for a 4x4 quad, 128 for isolines) — but nothing
+  reaches the framebuffer, and the remaining bug is in the draw's index-buffer
+  address. Both stages stay behind `PAN_GL_EMULATED_STAGES` (off by default),
+  so the driver advertises ES 3.1; with the knob on it reports ES 3.2 and GLSL
+  ES 3.20 plus `GL_OES_geometry_shader` and `GL_OES_tessellation_shader`. It
+  reports the version the caps imply, not a supported configuration: a title
+  that uses tessellation today gets correct states and a blank picture.
 - Known holes: ES-3.2-only titles (above), one D3D translation-layer title, and
   real MSRTT anti-aliasing resolve.
 
@@ -117,20 +126,26 @@ On top of Mesa 27.0.0-devel (the tree in this repository):
   waiting for the frame, sample-0 writeback for MSRTT formats v9 cannot average,
   and the CPU counter-frequency read in 32-bit builds so PanVK exposes Vulkan
   1.4 and its timestamp queries to 32-bit processes too.
-- **GL geometry and tessellation, emulated as compute**: the Valhall job set has no
-  geometry or tessellation stage, so both are expressed the way PanVK does it,
-  through the shared libpoly lowering: the tess control shader becomes a compute
-  job with one workgroup per patch and one invocation per output vertex, the
-  tessellator runs as GPU kernels and the tess eval shader becomes a point-in,
-  point-out geometry shader, and a geometry shader becomes one compute job
-  between the vertex and tiler jobs. The frontend side is in place (`pan_gs.h`,
-  the NIR lowering, the stage keys and CSOs, `gl_Layer`/`gl_ViewportIndex` moved
-  into slots the emulation writes, a per-viewport fragment discard because the
-  tiler has one scissor for every viewport, and real viewport/scissor arrays).
-  The draw path that runs the jobs is not in yet, and it has one open question:
-  this generation of the hardware has no `ATTRIBUTE_BUFFER` descriptor, its
-  varying records live in the vertex job's own allocation, so the emulation's
-  buffers have to reach the tiler another way.
+- **GL geometry and tessellation, emulated as compute**: the Valhall job set has
+  no geometry or tessellation stage, so both are expressed the way PanVK does
+  it, through the shared libpoly lowering. A geometry shader's shader object
+  becomes the tessellation-free RAST program (a vertex shader, so the fragment
+  shader links against its varying layout) plus a compute program run once per
+  input primitive and instance; the API vertex shader in front of it is a
+  software vertex shader that writes its outputs to memory by explicit index,
+  because in a compute job the attribute fetch does not index instance-rate data
+  by the instance it is given, so behind a geometry shader every descriptor is
+  vertex-rate and the divisor is applied in the shader. A tessellation control
+  shader becomes a compute program with one workgroup per patch and one
+  invocation per output vertex (with a real workgroup barrier when the patch is
+  wider than the 16-lane subgroup), the tessellator runs as GPU kernels that
+  count, prefix-sum and then write the domain points and a 32-bit index buffer
+  into a device-wide bump heap, and the evaluation shader is lowered to a
+  hardware vertex shader drawn once per index. The last step is the one JM path
+  that uses an indirect draw: the vertex job is queued parked and a helper
+  kernel patches its counts from the command the tessellator wrote. The draw
+  path for geometry shaders is complete; the tessellation one runs and does not
+  yet produce pixels (see the status above).
 - **Fixes**: narrow ASTC decode on v9, PUBG's MSRTT anti-aliasing hang (with a
   driconf entry), plus the usual `PAN_MESA_DEBUG` / `debug.mesa.*` knobs.
 
