@@ -39,13 +39,15 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
   group 352/1,028 and the multisample storage group 2,706/7,858 all pass with 0
   failures.
 - **The advertised GL version is `OpenGL ES 3.1`, and that is deliberate.** ES
-  3.2 is only claimed when every extension the spec requires is present, and
-  this driver does not yet run a geometry or tessellation shader, so
-  `GL_OES_geometry_shader` is absent and the advertised version stays at 3.1
-  (the blob claims 3.2 because it does have those stages). Titles that hard-gate
-  on `ES 3.2+` therefore refuse to start here even where their rendering would
-  work; the version override (`debug.mesa.gles.version.override=3.2`) gets past
-  such a gate and is a diagnostic, not a supported configuration.
+  3.2 is only claimed when every extension the spec requires is present, and the
+  geometry and tessellation stages, which are what `GL_OES_geometry_shader` and
+  `GL_OES_tessellation_shader` hang off, stay behind an off-by-default knob
+  (`PAN_GL_EMULATED_STAGES`) until their remaining features are in and the
+  choice of when to claim the version is made. The blob claims 3.2
+  because it has those stages in hardware. Titles that hard-gate on `ES 3.2+`
+  therefore refuse to start here even where their rendering would work; the
+  version override (`debug.mesa.gles.version.override=3.2`) gets past such a
+  gate and is a diagnostic, not a supported configuration.
 - **ES 3.2 is in progress, and the honest route is a compute emulation.** This
   GPU has no geometry or tessellation job, so both stages are expressed the way
   PanVK does it, through the shared libpoly lowering: a geometry shader becomes
@@ -53,24 +55,24 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
   shader a compute job with one workgroup per patch, after which the tessellator
   runs as GPU kernels and the tessellation evaluation shader is shaded as the
   draw's hardware vertex shader over the index buffer the tessellator wrote.
-  **The geometry shader draws**: through the emulation, 11 pixel-checked cases
-  (static and dynamic output topologies, VBO attributes, indexing, instancing,
-  divisor-1 attributes, invocations, line strips, mediump varyings) all match,
-  and dEQP's GLES 3.1 `geometry_shading` group is 188 pass / 23 fail / 22 skip
-  with 0 crashes, the failures being layered rendering and a few query and
-  transform-feedback corners. **Tessellation is built but not rendering yet**:
-  the whole chain runs on the device — software vertex job, control-shader job,
-  the three tessellator kernels, the prefix sum, and a real indexed indirect
-  vertex job whose index count comes out of the tessellator (39 indices for a
-  three-ring triangle patch, 96 for a 4x4 quad, 128 for isolines) — but nothing
-  reaches the framebuffer, and the remaining bug is in the draw's index-buffer
-  address. Both stages stay behind `PAN_GL_EMULATED_STAGES` (off by default),
-  so the driver advertises ES 3.1; with the knob on it reports ES 3.2 and GLSL
-  ES 3.20 plus `GL_OES_geometry_shader` and `GL_OES_tessellation_shader`. It
-  reports the version the caps imply, not a supported configuration: a title
-  that uses tessellation today gets correct states and a blank picture.
-- Known holes: ES-3.2-only titles (above), one D3D translation-layer title, and
-  real MSRTT anti-aliasing resolve.
+  **Both stages draw.** Geometry: 12 pixel-checked cases (static and dynamic
+  output topologies, VBO attributes, indexing, instancing, divisor-1
+  attributes, invocations, line strips, mediump varyings, layered output) all
+  match. Tessellation: the 1,044-case dEQP GLES 3.1 tessellation suite is
+  **1,032 pass / 8 fail / 4 skip**, against the r54p1 blob's 832 / 0 / 212 on
+  the same cases, and the eight failures are geometry-shader features, not
+  tessellation. The whole dEQP `geometry_shading` group is **201 pass / 5 fail
+  / 1 skip** (it was 188 / 23 / 22), and the five left are transform feedback
+  from a geometry shader, the two primitive counters with a geometry shader,
+  and a primitive restart in front of one. Layered rendering works through the
+  tiler's per-layer primitive lists: one draw, one frame descriptor and one
+  fragment job per layer, with a fragment shader's `gl_Layer` read back from
+  the frame descriptor. With the knob off the driver advertises ES 3.1 and the
+  AOSP mustpass is at the baseline; with it on it reports ES 3.2 and GLSL ES
+  3.20 plus both stage extensions.
+- Known holes: ES-3.2-only titles (above), transform feedback from a geometry
+  shader and the primitive counters that go with it, one D3D translation-layer
+  title, and real MSRTT anti-aliasing resolve.
 
 ## What is patched
 
@@ -143,9 +145,25 @@ On top of Mesa 27.0.0-devel (the tree in this repository):
   into a device-wide bump heap, and the evaluation shader is lowered to a
   hardware vertex shader drawn once per index. The last step is the one JM path
   that uses an indirect draw: the vertex job is queued parked and a helper
-  kernel patches its counts from the command the tessellator wrote. The draw
-  path for geometry shaders is complete; the tessellation one runs and does not
-  yet produce pixels (see the status above).
+  kernel patches its counts from the command the tessellator wrote. A tessellated
+  draw's scratchpad, index-buffer padding, IDVS padding invocations, winding and
+  point size all needed their own handling, and transform feedback from the
+  evaluation shader (a parked compute job plus its setup kernel, with the GPU's
+  counters copied back only where the CPU consumes them) and transformation from
+  the evaluation shader to a geometry shader (software evaluation shader, the
+  indirect geometry setup, a parked indirect raster draw) are wired through the
+  same machinery. Both draw paths produce correct pictures (see the status
+  above).
+- **Layered rendering**: the tiler bins primitives into one primitive list per
+  layer and a frame descriptor selects the list it writes with its internal
+  layer index, so a layered framebuffer is one draw with one frame descriptor
+  and one fragment job per layer. The fragment job slot became a job chain to
+  submit them, the tiler context carries the layer count, the primitive
+  descriptor sets the hardware layer-index enable bit when the last
+  pre-rasterization stage writes `gl_Layer`, and a fragment shader's `gl_Layer`
+  reads the frame descriptor's frame argument, which is the layer its fragment
+  job writes. Valhall only; the older generations have no layer count in the
+  tiler context.
 - **Fixes**: narrow ASTC decode on v9, PUBG's MSRTT anti-aliasing hang (with a
   driconf entry), plus the usual `PAN_MESA_DEBUG` / `debug.mesa.*` knobs.
 
