@@ -18,8 +18,9 @@ struct panfrost_jm_batch {
       /* Vertex/tiler/compute job chain. */
       struct pan_jc vtc_jc;
 
-      /* Fragment job, only one per batch. */
-      uint64_t frag;
+      /* Fragment job chain. One job for an ordinary batch, one per layer for
+       * a layered framebuffer (see pan_job.h's fb_layer_count). */
+      struct pan_jc frag_jc;
    } jobs;
 };
 

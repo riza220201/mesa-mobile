@@ -116,6 +116,16 @@ struct panfrost_batch {
    /* Framebuffer descriptor. */
    struct pan_ptr framebuffer;
 
+   /* PATCH: layered rendering. A framebuffer whose attachments span more than
+    * one layer gets one frame descriptor (and one fragment job) per layer, the
+    * way the tiler's per-layer primitive lists are meant to be consumed. The
+    * descriptors are allocated by jm_emit_fbds, which runs before the fragment
+    * jobs are emitted; fb_layer_count is their number (0 until then, and for
+    * every ordinary batch).
+    */
+   struct pan_ptr *framebuffer_layers;
+   unsigned fb_layer_count;
+
    /* Thread local storage descriptor. */
    struct pan_ptr tls;
 

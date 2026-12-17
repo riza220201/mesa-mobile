@@ -139,6 +139,10 @@ panfrost_batch_cleanup(struct panfrost_context *ctx,
    panfrost_pool_cleanup(&batch->pool);
    panfrost_pool_cleanup(&batch->invisible_pool);
 
+   /* PATCH: layered rendering's per-layer frame descriptors (the descriptors
+    * themselves live in the pool above; only the pointer array is ours). */
+   free(batch->framebuffer_layers);
+
    if (batch->type == PANFROST_BATCH_RENDER)
       util_unreference_framebuffer_state(&batch->key);
 

@@ -242,7 +242,7 @@ jm_submit_batch_kbase(struct panfrost_batch *batch, bool has_draws,
          .jc = batch->jm.jobs.vtc_jc.first_job, .core_req = 0x16};
    if (has_frag)
       jobs[n++] = (struct kbase_kmod_jm_job){
-         .jc = batch->jm.jobs.frag, .core_req = 0x01};
+         .jc = batch->jm.jobs.frag_jc.first_job, .core_req = 0x01};
 
    /* PAN_KBASE_CTRL_NO_SUBMIT=1: negative control, nothing reaches the GPU. */
    static int ctrl_no_submit = -1;
@@ -372,8 +372,8 @@ GENX(jm_submit_batch)(struct panfrost_batch *batch)
    }
 
    if (has_frag) {
-      ret = jm_submit_jc(batch, batch->jm.jobs.frag, reqs | PANFROST_JD_REQ_FS,
-                         out_sync);
+      ret = jm_submit_jc(batch, batch->jm.jobs.frag_jc.first_job,
+                         reqs | PANFROST_JD_REQ_FS, out_sync);
       if (ret)
          goto done;
    }
@@ -416,18 +416,70 @@ GENX(jm_emit_fbds)(struct panfrost_batch *batch, struct pan_fb_info *fb,
    const bool has_zs_ext = (fb->zs.view.zs || fb->zs.view.s || crc_rt >= 0);
 #endif
 
-   const struct pan_fbd_descs fb_descs = {
-      .fbd = batch->framebuffer.cpu,
-#if PAN_ARCH >= 5
-      .zs_crc =
-         has_zs_ext ? batch->framebuffer.cpu + pan_size(FRAMEBUFFER) : NULL,
-      .rts = has_zs_ext ? batch->framebuffer.cpu + pan_size(FRAMEBUFFER) +
-                             pan_size(ZS_CRC_EXTENSION)
-                        : batch->framebuffer.cpu + pan_size(FRAMEBUFFER),
+   /* PATCH: layered rendering. The tiler bins primitives into one primitive
+    * list per layer (the context's layer count, set in jm_emit_tiler_desc) and
+    * the frame descriptor selects the list it writes with its "internal layer
+    * index", so a layered framebuffer needs one descriptor, and one fragment
+    * job, per layer. pan_emit_fbd adds the view's own first layer to the
+    * index, so layer l here is attachment layer first_layer + l. The context's
+    * layer offset stays 0, which pan_emit_fbd asserts, so list l is layer l
+    * and one draw over gl_Layer fills all of them.
+    *
+    * Only Valhall's tiler has a layer count; the older ones have a single
+    * primitive list and no layered attachments to render into. */
+   const unsigned fb_layers =
+#if PAN_ARCH == 9
+      MAX2(util_framebuffer_get_num_layers(&batch->key), 1);
+#else
+      1;
 #endif
-   };
-   batch->framebuffer.gpu |=
-      GENX(pan_emit_fbd)(fb, 0, tls, &batch->tiler_ctx, &fb_descs);
+
+   batch->fb_layer_count = fb_layers;
+   if (fb_layers > 1 && !batch->framebuffer_layers) {
+      batch->framebuffer_layers =
+         calloc(fb_layers, sizeof(*batch->framebuffer_layers));
+      if (!batch->framebuffer_layers) {
+         mesa_loge("panfrost: cannot allocate per-layer frame descriptors");
+         batch->fb_layer_count = 1;
+         return;
+      }
+
+      /* The batch's own descriptor covers layer 0. */
+      batch->framebuffer_layers[0] = batch->framebuffer;
+
+#if PAN_ARCH == 9
+      for (unsigned l = 1; l < fb_layers; l++) {
+         batch->framebuffer_layers[l] = pan_pool_alloc_desc_aggregate(
+            &batch->pool.base, PAN_DESC(FRAMEBUFFER),
+            PAN_DESC(ZS_CRC_EXTENSION),
+            PAN_DESC_ARRAY(MAX2(batch->key.nr_cbufs, 1), RENDER_TARGET));
+         if (!batch->framebuffer_layers[l].cpu) {
+            mesa_loge("panfrost: cannot allocate a per-layer frame descriptor");
+            batch->fb_layer_count = l;
+            return;
+         }
+      }
+#endif
+   }
+
+   for (unsigned l = 0; l < batch->fb_layer_count; l++) {
+      const struct pan_ptr fbd = batch->framebuffer_layers
+                                    ? batch->framebuffer_layers[l]
+                                    : batch->framebuffer;
+      const struct pan_fbd_descs fb_descs = {
+         .fbd = fbd.cpu,
+#if PAN_ARCH >= 5
+         .zs_crc = has_zs_ext ? fbd.cpu + pan_size(FRAMEBUFFER) : NULL,
+         .rts = has_zs_ext ? fbd.cpu + pan_size(FRAMEBUFFER) +
+                                pan_size(ZS_CRC_EXTENSION)
+                           : fbd.cpu + pan_size(FRAMEBUFFER),
+#endif
+      };
+      uint64_t *tag = batch->framebuffer_layers
+                         ? &batch->framebuffer_layers[l].gpu
+                         : &batch->framebuffer.gpu;
+      *tag |= GENX(pan_emit_fbd)(fb, l, tls, &batch->tiler_ctx, &fb_descs);
+   }
 }
 
 void
@@ -436,18 +488,29 @@ GENX(jm_emit_fragment_job)(struct panfrost_batch *batch,
 {
    PAN_TRACE_FUNC(PAN_TRACE_GL_JM);
 
-   struct pan_ptr transfer =
-      pan_pool_alloc_desc(&batch->pool.base, FRAGMENT_JOB);
+   /* PATCH: layered rendering. One fragment job per layer, each handed that
+    * layer's frame descriptor; the jobs are chained so the fragment unit
+    * writebacks each layer in turn. */
+   const unsigned count = MAX2(batch->fb_layer_count, 1);
 
-   GENX(pan_emit_fragment_job_payload)
-   (pfb, batch->framebuffer.gpu, transfer.cpu);
+   for (unsigned l = 0; l < count; l++) {
+      struct pan_ptr transfer =
+         pan_pool_alloc_desc(&batch->pool.base, FRAGMENT_JOB);
+      if (!transfer.cpu) {
+         mesa_loge("panfrost: cannot allocate a fragment job");
+         return;
+      }
 
-   pan_section_pack(transfer.cpu, FRAGMENT_JOB, HEADER, header) {
-      header.type = MALI_JOB_TYPE_FRAGMENT;
-      header.index = 1;
+      const struct pan_ptr fbd = batch->framebuffer_layers
+                                    ? batch->framebuffer_layers[l]
+                                    : batch->framebuffer;
+
+      GENX(pan_emit_fragment_job_payload)(pfb, fbd.gpu, transfer.cpu);
+
+      /* The chain sets the type itself; a layered batch has one per layer. */
+      pan_jc_add_job(&batch->jm.jobs.frag_jc, MALI_JOB_TYPE_FRAGMENT, false,
+                     false, 0, 0, &transfer, false);
    }
-
-   batch->jm.jobs.frag = transfer.gpu;
 }
 
 #if PAN_ARCH == 9
@@ -609,6 +672,16 @@ jm_emit_tiler_desc(struct panfrost_batch *batch)
 #if PAN_ARCH >= 9
       tiler.first_provoking_vertex =
          batch->first_provoking_vertex == U_TRISTATE_YES;
+
+#if PAN_ARCH == 9
+      /* PATCH: layered rendering. The tiler bins primitives into this many
+       * per-layer primitive lists (0-indexed from layer_offset, which stays 0
+       * so that list l is layer l); a frame descriptor's internal layer index
+       * then reads the list it writes. One is the hardware default and what
+       * every batch without layered attachments needs. */
+      tiler.layer_count =
+         MAX2(util_framebuffer_get_num_layers(&batch->key), 1);
+#endif
 #endif
    }
 
@@ -920,6 +993,21 @@ jm_emit_primitive(struct panfrost_batch *batch,
 
       cfg.index_count = draw->count;
       cfg.index_type = panfrost_translate_index_size(info->index_size);
+
+#if PAN_ARCH == 9
+      /* PATCH: layered rendering. With this set the tiler bins each primitive
+       * into the per-layer primitive list named by the vertex's gl_Layer
+       * output, and each frame descriptor then reads list l for layer l,
+       * instead of every primitive landing in list 0. This is the mechanism
+       * PanVK's CSF path and the Mali system driver use; the v9 JM path in
+       * PanVK instead replays the draw per layer and discards primitives whose
+       * layer differs, which is what our software-emulated GS relies on, so
+       * that path leaves this off.
+       */
+      cfg.layer_index_enable =
+         (ctx->prog[panfrost_hw_vs_stage(ctx)]->info.outputs_written &
+          VARYING_BIT_LAYER) != 0;
+#endif
 
       if (PAN_ARCH >= 9) {
          /* Base vertex offset on Valhall is used for both

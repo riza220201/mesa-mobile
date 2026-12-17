@@ -94,6 +94,44 @@ lower_sample_mask_writes(nir_builder *b, nir_intrinsic_instr *intrin,
    return true;
 }
 
+/* PATCH: layered rendering (Valhall JM). A fragment shader's gl_Layer is the
+ * layer the fragment job renders into, not the value the producer wrote: a
+ * layered draw runs the same geometry once per layer, so the producer's
+ * gl_Layer names the layer the *primitive* belongs to and is the same for all
+ * of them. The frame descriptor's frame argument carries the layer of the
+ * fragment job (pan_emit_fbd writes it, and PanVK reads this exact slot for
+ * gl_Layer on v9), so read that instead. */
+static bool
+lower_fs_layer_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   /* gl_Layer is declared flat, so a fragment read of it is a plain load. */
+   if (intr->intrinsic != nir_intrinsic_load_input &&
+       intr->intrinsic != nir_intrinsic_load_interpolated_input)
+      return false;
+
+   if (nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_LAYER)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *frame_arg = nir_load_frame_arg_pan(b);
+   nir_def *layer = nir_extract_u8_imm(b, nir_u2u32(b, frame_arg), 0);
+
+   nir_def_replace(&intr->def, layer);
+   return true;
+}
+
+static bool
+panfrost_lower_fs_layer_id(nir_shader *nir)
+{
+   assert(nir->info.stage == MESA_SHADER_FRAGMENT);
+
+   if (!(nir->info.inputs_read & VARYING_BIT_LAYER))
+      return false;
+
+   return nir_shader_intrinsics_pass(nir, lower_fs_layer_id,
+                                     nir_metadata_control_flow, NULL);
+}
+
 /*
  * PATCH: geometry shaders through libpoly, the design PanVK runs on this v9
  * silicon (panvk_vX_cmd_draw.c's launch_gs_v9, itself Honeykrisp's
@@ -1407,6 +1445,10 @@ panfrost_create_shader_state(struct pipe_context *pctx,
 
       if (nir->info.fs.accesses_pixel_local_storage)
          NIR_PASS(_, nir, panfrost_nir_lower_pls, pan_screen(pctx->screen));
+
+      /* PATCH: layered rendering (see panfrost_lower_fs_layer_id) */
+      if (dev->arch == 9)
+         NIR_PASS(_, nir, panfrost_lower_fs_layer_id);
    }
 
    /* PATCH: a geometry shader becomes its RAST program here (a vertex
