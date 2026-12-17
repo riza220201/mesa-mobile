@@ -489,18 +489,28 @@ panfrost_batch_get_scratchpad(struct panfrost_batch *batch,
    unsigned size = pan_get_total_stack_size(size_per_thread, thread_tls_alloc,
                                             core_id_range);
 
-   if (batch->scratchpad) {
-      assert(panfrost_bo_size(batch->scratchpad) >= size);
-   } else {
-      batch->scratchpad =
-         panfrost_batch_create_bo(batch, size, PAN_BO_INVISIBLE,
-                                  MESA_SHADER_VERTEX, "Thread local storage");
+   /* PATCH: the first caller used to size the batch's scratchpad for good,
+    * and a later, larger request only hit an assert (compiled out in release
+    * builds), so its threads spilled past the end of the buffer. Compute and
+    * precomp jobs ask with their own size as they are emitted: libpoly's
+    * tessellator COUNT pass needs 4x less than its WITH_COUNTS pass, which
+    * then overran a scratchpad COUNT had created (a GPU page fault when the
+    * neighbouring VA was unmapped, silent corruption when it was not). Grow
+    * by replacement: jobs already emitted keep the old BO, which the batch
+    * still holds a reference to until it is freed. */
+   if (batch->scratchpad && panfrost_bo_size(batch->scratchpad) >= size)
+      return batch->scratchpad;
 
-      if (batch->scratchpad)
-         panfrost_batch_add_bo(batch, batch->scratchpad);
+   struct panfrost_bo *bo =
+      panfrost_batch_create_bo(batch, size, PAN_BO_INVISIBLE,
+                               MESA_SHADER_VERTEX, "Thread local storage");
+
+   if (bo) {
+      panfrost_batch_add_bo(batch, bo);
+      batch->scratchpad = bo;
    }
 
-   return batch->scratchpad;
+   return bo;
 }
 
 struct panfrost_bo *

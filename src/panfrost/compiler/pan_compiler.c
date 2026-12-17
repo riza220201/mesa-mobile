@@ -499,9 +499,22 @@ pan_nir_lower_mediump_io(nir_shader *nir)
    case MESA_SHADER_FRAGMENT:
       modes = nir_var_shader_in;
       break;
+   case MESA_SHADER_TESS_EVAL:
+      /* PATCH: a TES that feeds the fragment shader becomes the draw's
+       * hardware vertex shader (gallium panfrost's libpoly path), so its
+       * outputs are narrowed like a vertex shader's. Otherwise the fragment
+       * shader's mediump inputs are 16 bits and the TES's outputs 32, and
+       * nir_opt_varyings moves fragment code that consumes a flat input into
+       * the TES with the 32-bit value (invalid NIR: dEQP shaders.linkage.
+       * es3x.tessellation.varying.qualifiers.flat). In front of a geometry
+       * shader its outputs are libpoly memory records and stay 32-bit. */
+      if (nir->info.next_stage != MESA_SHADER_FRAGMENT)
+         return;
+      modes = nir_var_shader_out;
+      break;
    default:
       /* PATCH: nir_lower_io calls this for every linked stage; the geometry
-       * and tessellation stages keep 32-bit IO. */
+       * and tessellation control stages keep 32-bit IO. */
       return;
    }
 

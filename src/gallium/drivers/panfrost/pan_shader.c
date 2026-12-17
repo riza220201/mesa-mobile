@@ -19,6 +19,7 @@
 #include "pan_nir.h"
 #include "pan_trace.h"
 #include "poly/nir/poly_nir.h"  /* PATCH: libpoly geometry shaders */
+#include "poly/cl/libpoly.h"   /* PATCH: poly_load_tess_coord */
 #include "compiler/bifrost/bifrost_compile.h"
 #include "panfrost/compiler/midgard/midgard_quirks.h"
 #include "shader_enums.h"
@@ -263,6 +264,170 @@ panfrost_widen_tcs_barrier(nir_builder *b, nir_intrinsic_instr *intr,
    return progress;
 }
 
+/* PATCH: a TES that is the draw's hardware vertex shader is shaded once per
+ * index of the tessellator's index buffer, and libpan's prefix sum pads that
+ * buffer with 16 0xffffffff entries because IDVS shades a few indices past the
+ * end of the draw. poly_nir_lower_tes(true) reads the raw id from
+ * load_vertex_id and decodes patch = id / 8192, point = id % 8192 from it, so a
+ * padding invocation read coord_allocs[524287] and its TCS outputs megabytes
+ * past their buffers: a GPU page fault (Memory is not mapped) that killed the
+ * whole draw when the neighbouring VA was unmapped (dEQP tessellation
+ * shader_input_output.barrier). Clamp the raw id of a padding invocation to
+ * patch 0, point 0 so every read stays in bounds (its outputs are never
+ * rasterized), and drop its writes to external memory (PanVK's
+ * panvk_v9_gate_side_effects drops the writes only; it detects padding by
+ * the same two markers). Runs right after
+ * poly_nir_lower_tes(true), where every load_vertex_id is the raw id. */
+static void
+panfrost_tes_guard_padding(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *raw = nir_load_vertex_id(&b);
+   nir_def *pad_index = nir_ieq_imm(&b, raw, 0xffffffff);
+   nir_def *raw0 = nir_bcsel(&b, pad_index, nir_imm_int(&b, 0), raw);
+
+   /* libpoly's v9 tessellator also pads every patch's point allocation to a
+    * multiple of 4 (IDVS shades vertex IDs in aligned groups of 4) and marks
+    * the padding points u = v = 0xffffffff. Those invocations carry an
+    * ordinary raw id, read u = 65536.0, and any TES arithmetic on it (an
+    * input array index from gl_TessCoord, in dEQP's barrier case) addressed
+    * the TCS outputs megabytes out of bounds. Treat them like padding
+    * indices. The loaded point is the one the TES's own coordinate load
+    * reads (CSE merges them). */
+   nir_def *coord =
+      poly_load_tess_coord(&b, nir_load_tess_param_buffer_poly(&b), raw0);
+   nir_def *pad_point = nir_flt(&b, nir_imm_float(&b, 1.5),
+                                    nir_channel(&b, coord, 0));
+   nir_def *pad = nir_ior(&b, pad_index, pad_point);
+   nir_def *safe = nir_bcsel(&b, pad_point, nir_imm_int(&b, 0), raw0);
+
+   struct util_dynarray writes;
+   util_dynarray_init(&writes, NULL);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_vertex_id &&
+             &intr->def != raw) {
+            nir_def_replace(&intr->def, safe);
+         } else if (nir_intrinsic_writes_external_memory(intr)) {
+            util_dynarray_append(&writes, instr);
+         }
+      }
+   }
+
+   util_dynarray_foreach(&writes, nir_instr *, pinstr) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(*pinstr);
+      const bool has_def = nir_intrinsic_infos[intr->intrinsic].has_dest;
+
+      b.cursor = nir_before_instr(&intr->instr);
+      nir_def *zero = has_def ? nir_imm_zero(&b, intr->def.num_components,
+                                             intr->def.bit_size)
+                              : NULL;
+      nir_push_if(&b, nir_inot(&b, pad));
+      nir_instr *clone = nir_instr_clone(nir, &intr->instr);
+      nir_builder_instr_insert(&b, clone);
+      nir_pop_if(&b, NULL);
+      if (has_def) {
+         nir_def *res = nir_if_phi(&b, &nir_instr_as_intrinsic(clone)->def, zero);
+         nir_def_rewrite_uses(&intr->def, res);
+      }
+      nir_instr_remove(&intr->instr);
+   }
+
+   util_dynarray_fini(&writes);
+   nir_progress(true, impl, nir_metadata_none);
+}
+
+/* PATCH: libpoly keeps tessellation IO in memory, 4 bytes per component, and
+ * its loads and stores take the bit size of the intrinsic they replace. The
+ * linker can still leave a mediump input or output of a TCS/TES at 16 bits
+ * (and moves fragment-shader code that consumes a flat mediump varying into
+ * the TES), so a 16-bit load read the low half of a 32-bit value (dEQP
+ * shaders.linkage.es3x.tessellation.varying.qualifiers.flat). Do the IO at 32
+ * bits and convert at the use, as pan_nir_lower_mediump_io keeps the IO of a
+ * vertex shader in front of a GS/TCS at 32 bits. `data` is the modes. */
+static bool
+panfrost_widen_16bit_io(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const nir_variable_mode modes = *(const nir_variable_mode *)data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_per_vertex_input:
+   case nir_intrinsic_load_output:
+   case nir_intrinsic_load_per_vertex_output: {
+      const bool is_in = intr->intrinsic == nir_intrinsic_load_input ||
+                         intr->intrinsic == nir_intrinsic_load_per_vertex_input;
+      if (!(modes & (is_in ? nir_var_shader_in : nir_var_shader_out)) ||
+          intr->def.bit_size != 16)
+         return false;
+
+      nir_alu_type base = nir_type_float;
+      if (nir_intrinsic_has_dest_type(intr)) {
+         base = nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
+         nir_intrinsic_set_dest_type(intr, base | 32);
+      }
+
+      intr->def.bit_size = 32;
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *narrow = base == nir_type_float ? nir_f2f16(b, &intr->def)
+                        : base == nir_type_int ? nir_i2i16(b, &intr->def)
+                                               : nir_u2u16(b, &intr->def);
+      nir_def_rewrite_uses_after(&intr->def, narrow);
+      return true;
+   }
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output: {
+      if (!(modes & nir_var_shader_out) || nir_src_bit_size(intr->src[0]) != 16)
+         return false;
+
+      nir_alu_type base = nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *v = intr->src[0].ssa;
+      nir_def *wide = base == nir_type_float ? nir_f2f32(b, v)
+                      : base == nir_type_int ? nir_i2i32(b, v)
+                                             : nir_u2u32(b, v);
+      nir_src_rewrite(&intr->src[0], wide);
+      nir_intrinsic_set_src_type(intr, base | 32);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static void
+panfrost_widen_tess_io(nir_shader *nir, nir_variable_mode modes)
+{
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, panfrost_widen_16bit_io,
+            nir_metadata_control_flow, &modes);
+}
+
+/* PATCH: the transform feedback variant of a TES lowered into the hardware
+ * vertex shader (panfrost_launch_tess_xfb) runs as a compute job over the
+ * tessellator's index buffer in primitive order: invocation i shades the
+ * domain point index_buffer[i] (libpoly's poly_load_tes_index, with its ccw
+ * swap) and writes XFB vertex i. The raw id of the hardware variant is
+ * load_vertex_id (panfrost_tes_guard_padding left one, at the top); this runs
+ * before nir_lower_xfb_to_stores, which would rewrite it. */
+static bool
+panfrost_tes_xfb_raw_id(nir_builder *b, nir_intrinsic_instr *intr,
+                        UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_vertex_id)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *id = poly_load_tes_index(b, nir_load_tess_param_buffer_poly(b),
+                                     nir_load_raw_vertex_id(b));
+   nir_def_replace(&intr->def, id);
+   return true;
+}
+
 /* A load_vertex_id_zero_base already in the vertex shader keeps its draw
  * semantics: the index the software fetch reads, without the first vertex. */
 static bool
@@ -303,9 +468,14 @@ panfrost_lower_sw_vs_linear_vertex_id(nir_builder *b, nir_intrinsic_instr *intr,
 static void
 panfrost_lower_sw_tes(nir_shader *s, uint64_t outputs)
 {
+   panfrost_widen_tess_io(s, nir_var_shader_in | nir_var_shader_out);
    NIR_PASS(_, s, poly_nir_lower_tes, false);
 
-   s->info.outputs_written = outputs;
+   /* poly_nir_lower_tes(false) added the primitive ID output the geometry
+    * shader reads (the patch index): keep its slot in the record layout, or
+    * its store lands on the next output's slot (VAR0's first component).
+    * panfrost_prepare_gs_tess reads the records with the same mask. */
+   s->info.outputs_written = outputs | VARYING_BIT_PRIMITIVE_ID;
    NIR_PASS(_, s, poly_nir_lower_vs_before_gs);
 
    s->info.stage = MESA_SHADER_COMPUTE;
@@ -444,6 +614,11 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
    if (s->info.stage == MESA_SHADER_VERTEX) {
       /* No IDVS for internal XFB shaders */
       inputs.no_idvs = s->info.has_transform_feedback_varyings;
+
+      if (s->info.has_transform_feedback_varyings && s->info.vs.tes_poly) {
+         NIR_PASS(_, s, nir_shader_intrinsics_pass, panfrost_tes_xfb_raw_id,
+                  nir_metadata_control_flow, NULL);
+      }
 
       if (s->info.has_transform_feedback_varyings) {
          static const nir_lower_xfb_to_stores_options xfb_options = {
@@ -639,6 +814,21 @@ panfrost_build_vs_key(struct panfrost_context *ctx,
    struct panfrost_uncompiled_shader *fs = ctx->uncompiled[MESA_SHADER_FRAGMENT];
 
    assert(fs != NULL && "too early");
+
+   /* PATCH: a TES lowered into the draw's hardware vertex shader
+    * (panfrost_create_tess, info.vs.tes_poly) is keyed like any hardware VS.
+    * The TCS bound in front of it must not select the software variant below:
+    * that rule is for the API vertex shader feeding the TCS, and taking it
+    * here compiled the TES as a compute program (panfrost_lower_sw_tes) that
+    * the draw then ran as its position shader, whenever the TES variant was
+    * re-selected with the TCS already bound (e.g. on the FS bind of a second
+    * program). A TES in front of a geometry shader is never lowered, keeps
+    * stage TESS_EVAL, and stays a software stage through next_stage. */
+   if (uncompiled->nir->info.stage == MESA_SHADER_VERTEX &&
+       uncompiled->nir->info.vs.tes_poly) {
+      key->noperspective_varyings = fs->noperspective_varyings;
+      return;
+   }
 
    /* PATCH: in front of a geometry or tessellation stage the vertex shader is
     * libpoly's software vertex shader (panfrost_lower_sw_vs). A geometry
@@ -969,9 +1159,40 @@ panfrost_create_tess(struct pipe_context *pctx,
        * in front of a geometry shader stays a TES; panfrost_lower_sw_tes turns
        * it into a compute program at compile time. */
       if (nir->info.next_stage != MESA_SHADER_GEOMETRY) {
+         /* point_mode without gl_PointSize: poly_nir_lower_tes writes the
+          * default size with nir_lower_default_point_size, whose store_output
+          * carries only io_semantics.location, i.e. base 0 - gl_Position's
+          * driver location. The position store then died behind it and the
+          * position half of the IDVS shader stored only the point size (dEQP
+          * primitive_bounding_box.points.*.vertex_tessellation_fragment).
+          * Write it here with a base of its own, so that pass is a no-op. */
+         if (nir->info.tess.point_mode &&
+             !(nir->info.outputs_written & VARYING_BIT_PSIZ)) {
+            nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+            unsigned base = 0;
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
+                  if (st->intrinsic == nir_intrinsic_store_output)
+                     base = MAX2(base, nir_intrinsic_base(st) + 1);
+               }
+            }
+            nir_builder b = nir_builder_at(nir_after_impl(impl));
+            nir_store_output(&b, nir_imm_float(&b, 1.0), nir_imm_int(&b, 0),
+                             .base = base, .src_type = nir_type_float32,
+                             .io_semantics.location = VARYING_SLOT_PSIZ,
+                             .io_semantics.num_slots = 1);
+            nir->info.outputs_written |= VARYING_BIT_PSIZ;
+            nir_progress(true, impl, nir_metadata_control_flow);
+         }
+         panfrost_widen_tess_io(nir, nir_var_shader_in);
          NIR_PASS(_, nir, poly_nir_lower_tes, true);
+         panfrost_tes_guard_padding(nir);
          NIR_PASS(_, nir, poly_nir_lower_sysvals);
          nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
       }
       return nir;
    }
@@ -988,6 +1209,7 @@ panfrost_create_tess(struct pipe_context *pctx,
     * a real workgroup barrier when the patch spans more than one warp: Mali
     * subgroups are 16 wide, and poly_nir_lower_tcs narrows to subgroup scope
     * (AGX's 32-wide subgroup covers a patch). */
+   panfrost_widen_tess_io(nir, nir_var_shader_in | nir_var_shader_out);
    NIR_PASS(_, nir, poly_nir_lower_tcs, false);
    if (so->tess.output_patch_size > pan_subgroup_size(dev->arch)) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, panfrost_widen_tcs_barrier,

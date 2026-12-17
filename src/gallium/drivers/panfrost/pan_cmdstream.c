@@ -55,6 +55,7 @@
 #include "poly/geometry.h"   /* PATCH: libpoly geometry/tessellation shaders */
 #include "poly/nir/poly_nir.h"
 #include "poly/tessellator.h"
+#include "libpan/geometry_helper.h" /* PATCH: panlib_tes_xfb_params */
 
 /* JOBX() is used to select the job backend helpers to call from generic
  * functions. */
@@ -1356,9 +1357,9 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
 
       case PAN_SYSVAL_XFB: {
          unsigned buf = PAN_SYSVAL_ID(sysval);
-         struct panfrost_compiled_shader *vs =
-            batch->ctx->prog[MESA_SHADER_VERTEX];
-         struct pipe_stream_output_info *so = &vs->stream_output;
+         /* PATCH: the shader being uploaded (the VS's or the TES's XFB
+          * variant), not whatever is bound as the vertex shader. */
+         struct pipe_stream_output_info *so = &ss->stream_output;
          unsigned stride = so->stride[buf] * 4;
 
          struct pipe_stream_output_target *target = NULL;
@@ -3651,6 +3652,196 @@ panfrost_launch_gs_prerast(struct panfrost_batch *batch,
    batch->nr_push_uniforms[st] = saved_nr_push;
    batch->nr_uniform_buffers[st] = saved_nr_ubos;
 }
+/* PATCH: a geometry shader after tessellation (PanVK's launch_gs_v9 with the
+ * tessellator's draw as its input). Its input is only known on the GPU: the
+ * TES runs as libpoly's software vertex shader once per index of the
+ * tessellator's index buffer (panfrost_lower_sw_tes; raw ids through
+ * poly_load_tes_index), so the GS input is that many vertices, not indexed, of
+ * the tessellated primitive. panlib_gs_setup_indirect reads the tessellator's
+ * draw, fills the vertex/geometry parameters, allocates the vertex records and
+ * the GS index buffer from the heap and promotes the parked SW TES and MAIN
+ * jobs with their grids; the RAST draw then reads poly_geometry_params::draw
+ * as an indirect command. Same buffers as panfrost_prepare_gs otherwise. */
+struct panfrost_gs_tess {
+   uint64_t args_gpu;
+   struct panlib_gs_indirect_params *args;
+   uint64_t draw_cmd;   /* the RAST draw's indirect command */
+   uint64_t index_base; /* 0: not indexed */
+   unsigned index_size;
+};
+
+static bool
+panfrost_prepare_gs_tess(struct panfrost_batch *batch, uint64_t tess_draw,
+                         struct pipe_draw_info *out_info,
+                         struct pipe_draw_start_count_bias *out_draw,
+                         struct panfrost_gs_tess *out)
+{
+   struct panfrost_context *ctx = batch->ctx;
+   struct panfrost_device *dev = pan_device(ctx->base.screen);
+   const struct panfrost_uncompiled_shader *tes =
+      ctx->uncompiled[MESA_SHADER_TESS_EVAL];
+   const struct panfrost_uncompiled_shader *gs =
+      ctx->uncompiled[MESA_SHADER_GEOMETRY];
+   const struct poly_gs_info *gsi = gs->gs.info;
+   const enum mesa_prim in_prim =
+      tes->tess.point_mode                        ? MESA_PRIM_POINTS
+      : tes->tess.prim == TESS_PRIMITIVE_ISOLINES ? MESA_PRIM_LINES
+                                                  : MESA_PRIM_TRIANGLES;
+
+   /* The TES's outputs are the records the GS reads, plus the primitive ID
+    * slot the software TES writes for it (panfrost_lower_sw_tes). */
+   const uint32_t one[3] = {1, 1, 1};
+   const uint64_t vs_outputs =
+      tes->nir->info.outputs_written | VARYING_BIT_PRIMITIVE_ID;
+   struct poly_vertex_params vp;
+   poly_vertex_params_init(&vp, vs_outputs, one);
+   struct pan_ptr vp_ptr = pan_pool_alloc_aligned(
+      &batch->pool.base, sizeof(vp) + 4 * PIPE_MAX_ATTRIBS, 8);
+   if (!vp_ptr.cpu)
+      return false;
+   memset(vp_ptr.cpu, 0, sizeof(vp) + 4 * PIPE_MAX_ATTRIBS);
+   memcpy(vp_ptr.cpu, &vp, sizeof(vp));
+
+   const size_t gp_size =
+      sizeof(struct poly_geometry_params) + PAN_POLY_GP_EXTRA_SIZE;
+   struct pan_ptr gp_ptr = pan_pool_alloc_aligned(&batch->pool.base, gp_size, 16);
+   if (!gp_ptr.cpu)
+      return false;
+   memset(gp_ptr.cpu, 0, gp_size);
+
+   const uint64_t extra = gp_ptr.gpu + sizeof(struct poly_geometry_params);
+   const uint64_t sink = extra + PAN_POLY_GP_STATS;
+
+   struct poly_geometry_params params;
+   poly_geometry_params_init(&params, in_prim, one);
+   params.flat_outputs = 0;
+   for (unsigned i = 0; i < POLY_MAX_SO_BUFFERS; ++i) {
+      params.xfb_offs_ptrs[i] = sink;
+      params.xfb_base_original[i] = sink;
+      params.xfb_size[i] = 0;
+   }
+   for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i) {
+      params.xfb_prims_generated_counter[i] = sink + 32;
+      params.prims_generated_counter[i] = sink + 40;
+      params.xfb_overflow[i] = sink + 48;
+   }
+   params.xfb_any_overflow = sink + 56;
+   params.count_buffer_stride = gsi->count_words * 4;
+
+   if (params.count_buffer_stride) {
+      /* MAIN alone writes into a scratch slot (no XFB prefix sum). */
+      struct pan_ptr cb = pan_pool_alloc_aligned(&batch->pool.base, 16, 16);
+      if (!cb.cpu)
+         return false;
+      memset(cb.cpu, 0, 16);
+      params.count_buffer = cb.gpu;
+   }
+
+   out->index_base = 0;
+   out->index_size = poly_gs_index_size(gsi->shape);
+   if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      /* Allocated from the heap by the setup; draw.first_index is relative to
+       * the heap base. */
+      out->index_base = dev->poly_heap->ptr.gpu;
+   } else if (gsi->shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+      struct pan_ptr p = pan_pool_alloc_aligned(&batch->pool.base,
+                                                sizeof(gsi->topology), 64);
+      if (!p.cpu)
+         return false;
+      memcpy(p.cpu, gsi->topology, sizeof(gsi->topology));
+      out->index_base = p.gpu;
+      params.output_index_buffer = p.gpu;
+   }
+   if (!out->index_base)
+      out->index_size = 0;
+
+   memcpy(gp_ptr.cpu, &params, sizeof(params));
+   *(uint32_t *)((uint8_t *)gp_ptr.cpu + sizeof(params) +
+                 PAN_POLY_GP_PROVOKING_LAST) =
+      !ctx->rasterizer->base.flatshade_first;
+
+   struct pan_ptr args = pan_pool_alloc_aligned(
+      &batch->pool.base, sizeof(struct panlib_gs_indirect_params), 16);
+   if (!args.cpu)
+      return false;
+   struct panlib_gs_indirect_params *a = args.cpu;
+   memset(a, 0, sizeof(*a));
+   a->draw = tess_draw;
+   a->vp = vp_ptr.gpu;
+   a->p = gp_ptr.gpu;
+   a->heap = dev->poly_heap_state->ptr.gpu;
+   a->vs_outputs = vs_outputs;
+   a->prim = in_prim;
+   a->prefix_sum = 0;
+   a->max_indices = gsi->max_indices;
+   a->shape = gsi->shape;
+
+   out->args = a;
+   out->args_gpu = args.gpu;
+   out->draw_cmd = gp_ptr.gpu + offsetof(struct poly_geometry_params, draw);
+
+   /* The TES (software) and the GS read these from here on; the API vertex
+    * shader and the TCS had theirs emitted with the tessellation's. */
+   ctx->poly.vertex_params = vp_ptr.gpu;
+   ctx->poly.geometry_params = gp_ptr.gpu;
+
+   *out_info = (struct pipe_draw_info){
+      .mode = gsi->mode,
+      .index_size = out->index_size,
+      .primitive_restart = out->index_size != 0,
+      .restart_index = out->index_size == 1 ? 0xff : 0xffffffff,
+      .instance_count = 1,
+   };
+   *out_draw = (struct pipe_draw_start_count_bias){.start = 0, .count = 0};
+   return true;
+}
+
+/* PATCH: the compute half of a geometry shader after tessellation: the setup,
+ * then the TES (software) and MAIN parked behind it. MAIN runs with the
+ * geometry stage's resources swapped in, as in panfrost_launch_gs_prerast. */
+static void
+panfrost_launch_gs_tess(struct panfrost_batch *batch,
+                        struct panfrost_gs_tess *gt)
+{
+   struct panfrost_context *ctx = batch->ctx;
+   const mesa_shader_stage st = MESA_SHADER_GEOMETRY;
+   struct panfrost_uncompiled_shader *gs = ctx->uncompiled[st];
+
+   panlib_gs_setup_indirect(batch, panlib_1d(1),
+                            (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
+                                                  PANLIB_BARRIER_JM_SUPPRESS_PREFETCH),
+                            gt->args_gpu);
+   batch->compute_count++;
+
+   gt->args->jobs[PANLIB_GS_JOB_VS] =
+      JOBX(launch_gfx_compute_parked)(batch, MESA_SHADER_TESS_EVAL);
+
+   if (!gs->gs.main_cs->bin.gpu)
+      return;
+
+   struct panfrost_compiled_shader *rast = ctx->prog[st];
+   uint64_t saved_rsd = batch->rsd[st];
+   uint64_t saved_ubo = batch->uniform_buffers[st];
+   uint64_t saved_push = batch->push_uniforms[st];
+   unsigned saved_nr_push = batch->nr_push_uniforms[st];
+   unsigned saved_nr_ubos = batch->nr_uniform_buffers[st];
+
+   ctx->prog[st] = gs->gs.main_cs;
+   batch->rsd[st] = panfrost_emit_compute_shader_meta(batch, st);
+   batch->uniform_buffers[st] = panfrost_emit_const_buf(
+      batch, st, &batch->nr_uniform_buffers[st], &batch->push_uniforms[st],
+      &batch->nr_push_uniforms[st]);
+
+   gt->args->jobs[PANLIB_GS_JOB_MAIN] =
+      JOBX(launch_gfx_compute_parked)(batch, st);
+
+   ctx->prog[st] = rast;
+   batch->rsd[st] = saved_rsd;
+   batch->uniform_buffers[st] = saved_ubo;
+   batch->push_uniforms[st] = saved_push;
+   batch->nr_push_uniforms[st] = saved_nr_push;
+   batch->nr_uniform_buffers[st] = saved_nr_ubos;
+}
 #endif
 
 #if PAN_ARCH == 9
@@ -3675,7 +3866,7 @@ panfrost_prepare_tess(struct panfrost_batch *batch,
                       const struct pipe_draw_start_count_bias *draw,
                       struct pipe_draw_info *out_info,
                       struct pipe_draw_start_count_bias *out_draw,
-                      uint64_t *out_draws)
+                      uint64_t *out_draws, int *out_rb_slot)
 {
    struct panfrost_context *ctx = batch->ctx;
    struct panfrost_device *dev = pan_device(batch->ctx->base.screen);
@@ -3794,10 +3985,13 @@ panfrost_prepare_tess(struct panfrost_batch *batch,
       .ccw = 0,
    };
 
-   /* The tessellator always produces clockwise triangles; swap in the TES
-    * dynamically when the TES declares ccw (as PanVK/asahi). */
+   /* The tessellator always emits its triangles in one order. libpoly reads
+    * ccw only in poly_load_tes_index, i.e. when the TES runs as compute in
+    * front of a geometry shader; GL's lower-left domain origin inverts it
+    * (asahi: !ccw, PanVK: ccw ^ LOWER_LEFT). When the TES is the hardware
+    * vertex shader the winding is a front-face flip in jm_emit_tiler_draw. */
    if (!tp.points_mode && tes->tess.prim != TESS_PRIMITIVE_ISOLINES)
-      tp.ccw = tes->tess.ccw;
+      tp.ccw = !tes->tess.ccw;
 
    switch (tes->tess.spacing) {
    case TESS_SPACING_EQUAL:
@@ -3828,6 +4022,20 @@ panfrost_prepare_tess(struct panfrost_batch *batch,
    tp.counts = storage.gpu + counts_offs;
    tp.out_draws = storage.gpu + draw_offs;
    tp.index_buffer = 0; /* the prefix sum allocates it in the heap */
+
+   /* The CPU needs this draw's results (transform feedback offsets, primitive
+    * queries): keep its out draw, and the XFB parameters, in a readback slot
+    * (panfrost_tess_resolve). */
+   *out_rb_slot = -1;
+   const bool xfb = ctx->streamout.num_targets && tes->xfb;
+   const bool queries = ctx->active_queries && ctx->tess_rb.prim_queries;
+   if (xfb || queries) {
+      const uint8_t vpp = tp.points_mode ? 1 : tp.isolines ? 2 : 3;
+      *out_rb_slot = panfrost_tess_rb_alloc(ctx, batch, vpp, queries, xfb);
+      if (*out_rb_slot >= 0)
+         tp.out_draws = ctx->tess_rb.bo->ptr.gpu +
+                        *out_rb_slot * PAN_TESS_RB_SLOT_SIZE + PAN_TESS_RB_DRAW;
+   }
    tp.statistic = 0;
 
    struct pan_ptr tp_ptr =
@@ -3850,8 +4058,79 @@ panfrost_prepare_tess(struct panfrost_batch *batch,
       .instance_count = 1,
    };
    *out_draw = (struct pipe_draw_start_count_bias){.start = 0, .count = 0};
-   *out_draws = storage.gpu + draw_offs;
+   *out_draws = tp.out_draws;
    return true;
+}
+
+/* PATCH: transform feedback from the TES (PanVK's launch_tes_xfb_v9): its
+ * XFB variant, as a compute job over the tessellator's index buffer whose
+ * size the GPU patches in (GENX(jm_launch_tess_xfb)). The buffers' byte
+ * offsets at this draw go to panlib_tes_xfb_setup with their sizes, so the
+ * count is clamped to what fits; the CPU target offsets advance by that count
+ * when panfrost_tess_resolve reads it back. Run with the XFB variant bound in
+ * place of the TES, as panfrost_launch_xfb does with the vertex shader. */
+static void
+panfrost_launch_tess_xfb(struct panfrost_batch *batch, int rb_slot)
+{
+   struct panfrost_context *ctx = batch->ctx;
+   struct panfrost_uncompiled_shader *tes_u =
+      ctx->uncompiled[MESA_SHADER_TESS_EVAL];
+   struct panfrost_compiled_shader *tes = ctx->prog[MESA_SHADER_TESS_EVAL];
+
+   if (rb_slot < 0 || !ctx->tess_rb.slot[rb_slot].xfb || !tes_u->xfb ||
+       !tes_u->xfb->bin.gpu)
+      return;
+
+   STATIC_ASSERT(offsetof(struct panlib_tes_xfb_params, count) +
+                    PAN_TESS_RB_XFB == PAN_TESS_RB_XFB_COUNT);
+   STATIC_ASSERT(PAN_TESS_RB_XFB + sizeof(struct panlib_tes_xfb_params) <=
+                 PAN_TESS_RB_OFFSETS);
+
+   uint8_t *cpu = (uint8_t *)ctx->tess_rb.bo->ptr.cpu +
+                  rb_slot * PAN_TESS_RB_SLOT_SIZE;
+   const uint64_t gpu =
+      ctx->tess_rb.bo->ptr.gpu + rb_slot * PAN_TESS_RB_SLOT_SIZE;
+   struct panlib_tes_xfb_params *p =
+      (struct panlib_tes_xfb_params *)(cpu + PAN_TESS_RB_XFB);
+   uint32_t *offsets = (uint32_t *)(cpu + PAN_TESS_RB_OFFSETS);
+   const struct pipe_stream_output_info *so = &tes->stream_output;
+
+   p->draw = gpu + PAN_TESS_RB_DRAW;
+   p->offsets = gpu + PAN_TESS_RB_OFFSETS;
+   p->verts_per_prim = ctx->tess_rb.slot[rb_slot].vpp;
+   for (unsigned b = 0; b < 4; b++) {
+      struct pipe_stream_output_target *target =
+         b < ctx->streamout.num_targets ? ctx->streamout.targets[b] : NULL;
+      if (!target || !so->stride[b])
+         continue;
+
+      p->stride[b] = so->stride[b] * 4;
+      offsets[b] = pan_so_target(target)->offset * p->stride[b];
+      p->size[b] = target->buffer_size;
+   }
+
+   const mesa_shader_stage st = MESA_SHADER_TESS_EVAL;
+   uint64_t saved_rsd = batch->rsd[st];
+   uint64_t saved_ubo = batch->uniform_buffers[st];
+   uint64_t saved_push = batch->push_uniforms[st];
+   unsigned saved_nr_push = batch->nr_push_uniforms[st];
+   unsigned saved_nr_ubos = batch->nr_uniform_buffers[st];
+
+   tes_u->xfb->stream_output = tes->stream_output;
+   ctx->prog[st] = tes_u->xfb;
+   batch->rsd[st] = panfrost_emit_compute_shader_meta(batch, st);
+   batch->uniform_buffers[st] = panfrost_emit_const_buf(
+      batch, st, &batch->nr_uniform_buffers[st], &batch->push_uniforms[st],
+      &batch->nr_push_uniforms[st]);
+
+   p->job = JOBX(launch_tess_xfb)(batch, gpu + PAN_TESS_RB_XFB);
+
+   ctx->prog[st] = tes;
+   batch->rsd[st] = saved_rsd;
+   batch->uniform_buffers[st] = saved_ubo;
+   batch->push_uniforms[st] = saved_push;
+   batch->nr_push_uniforms[st] = saved_nr_push;
+   batch->nr_uniform_buffers[st] = saved_nr_ubos;
 }
 
 /* PATCH: the compute side of a tessellated draw, right after
@@ -4064,31 +4343,45 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
     * jobs, the tessellator, and the TES as the hardware VS over the index
     * buffer the tessellator wrote (panfrost_prepare_tess). */
    const bool gs = ctx->uncompiled[MESA_SHADER_GEOMETRY] != NULL;
-   const bool tess = !gs && ctx->uncompiled[MESA_SHADER_TESS_EVAL] != NULL;
+   const bool has_tes = ctx->uncompiled[MESA_SHADER_TESS_EVAL] != NULL;
+   /* tess: the TES is the draw's hardware vertex shader; gs_tess: a geometry
+    * shader follows it (the TES runs as compute, panfrost_prepare_gs_tess). */
+   const bool tess = !gs && has_tes;
+   const bool gs_tess = gs && has_tes;
+   struct panfrost_gs_tess gt = {0};
    struct pipe_draw_info gs_info;
    struct pipe_draw_start_count_bias gs_draw;
    uint64_t gs_indices = 0;
    uint64_t tess_out_draws = 0;
-   if (gs && !panfrost_prepare_gs(batch, info, draw, &gs_info, &gs_draw,
-                                  &gs_indices))
+   int tess_rb_slot = -1;
+   if (gs && !gs_tess &&
+       !panfrost_prepare_gs(batch, info, draw, &gs_info, &gs_draw, &gs_indices))
       return;
-   if (tess &&
+   if (has_tes &&
        !panfrost_prepare_tess(batch, info, draw, &gs_info, &gs_draw,
-                              &tess_out_draws))
+                              &tess_out_draws, &tess_rb_slot))
       return;
-#endif
 
+   /* A tessellated draw's primitives are counted when its results are read
+    * back (panfrost_tess_resolve), and it advances no XFB offset here. */
+   if (!has_tes)
+#endif
    panfrost_statistics_record(ctx, info, draw);
 
    panfrost_update_state_3d(batch);
    panfrost_update_shader_state(batch, MESA_SHADER_VERTEX);
 #if PAN_ARCH == 9
+   if (has_tes)
+      panfrost_update_shader_state(batch, MESA_SHADER_TESS_CTRL);
+   /* The API vertex shader and the TCS have the tessellation's vertex
+    * parameters; from here on the TES and GS read the geometry shader's. */
+   if (gs_tess &&
+       !panfrost_prepare_gs_tess(batch, tess_out_draws, &gs_info, &gs_draw, &gt))
+      return;
+   if (has_tes)
+      panfrost_update_shader_state(batch, MESA_SHADER_TESS_EVAL);
    if (gs)
       panfrost_update_shader_state(batch, MESA_SHADER_GEOMETRY);
-   if (tess) {
-      panfrost_update_shader_state(batch, MESA_SHADER_TESS_CTRL);
-      panfrost_update_shader_state(batch, MESA_SHADER_TESS_EVAL);
-   }
 #endif
    panfrost_update_shader_state(batch, MESA_SHADER_FRAGMENT);
    panfrost_clean_state_3d(ctx);
@@ -4098,6 +4391,9 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
    }
 
    /* Increment transform feedback offsets */
+#if PAN_ARCH == 9
+   if (!has_tes)
+#endif
    panfrost_update_streamout_offsets(ctx);
 
    /* Any side effects must be handled by the XFB shader, so we only need
@@ -4120,7 +4416,16 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
 #endif
 
 #if PAN_ARCH == 9
-   if (gs) {
+   if (gs_tess) {
+      /* Tessellator, then the TES (software) and MAIN behind the indirect GS
+       * setup, then RAST over the draw the setup wrote. */
+      panfrost_launch_tess(batch, info, draw);
+      panfrost_launch_gs_tess(batch, &gt);
+      JOBX(launch_tess_draw)(batch, &gs_info, drawid_offset, &gs_draw, 0,
+                             gt.draw_cmd, gt.index_base, gt.index_size);
+      batch->draw_count++;
+      return;
+   } else if (gs) {
       panfrost_launch_gs_prerast(batch, info, draw);
 
       /* The rasterization draw: RAST over the index buffer MAIN wrote. */
@@ -4131,12 +4436,15 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
       panfrost_increase_vertex_count(batch, vertex_count);
    } else if (tess) {
       panfrost_launch_tess(batch, info, draw);
+      panfrost_launch_tess_xfb(batch, tess_rb_slot);
 
       /* The tessellated draw: an indexed indirect draw over the poly heap's
        * index buffer, the TES as the hardware VS. Its count is only known on
        * the GPU, so the job is parked and patched at execution time. */
       JOBX(launch_tess_draw)(batch, &gs_info, drawid_offset, &gs_draw, 0,
-                             tess_out_draws);
+                             tess_out_draws,
+                             pan_device(ctx->base.screen)->poly_heap->ptr.gpu,
+                             4);
       batch->draw_count++;
       return;
    }
@@ -4329,6 +4637,11 @@ panfrost_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       return;
 
    ctx->draw_calls++;
+
+   /* PATCH: a draw writing transform feedback starts where the pending
+    * tessellated draws left the targets. */
+   if (ctx->tess_rb.num_slots && ctx->streamout.num_targets)
+      panfrost_tess_resolve(ctx);
 
    if (indirect && indirect->buffer) {
       assert(num_draws == 1);

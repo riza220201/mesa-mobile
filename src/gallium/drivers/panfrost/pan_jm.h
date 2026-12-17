@@ -83,7 +83,17 @@ void GENX(jm_launch_tess_draw)(struct panfrost_batch *batch,
                                const struct pipe_draw_info *info,
                                unsigned drawid_offset,
                                const struct pipe_draw_start_count_bias *draw,
-                               unsigned vertex_count, uint64_t out_draw);
+                               unsigned vertex_count, uint64_t out_draw,
+                               uint64_t index_base, unsigned index_size);
+
+/* PATCH: a graphics-stage compute job parked for an indirect GS setup. */
+uint64_t GENX(jm_launch_gfx_compute_parked)(struct panfrost_batch *batch,
+                                            mesa_shader_stage stage);
+
+/* PATCH: the TES transform-feedback compute job, parked and patched by
+ * panlib_tes_xfb_setup (queued here, in front of it). Returns the job. */
+uint64_t GENX(jm_launch_tess_xfb)(struct panfrost_batch *batch,
+                                  uint64_t xfb_params);
 
 void GENX(jm_launch_xfb)(struct panfrost_batch *batch,
                          const struct pipe_draw_info *info, unsigned count);

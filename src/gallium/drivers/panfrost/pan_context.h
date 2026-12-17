@@ -120,6 +120,14 @@ struct panfrost_streamout {
    unsigned num_targets;
 };
 
+/* PATCH: one tessellated draw's readback slot (ctx->tess_rb). */
+#define PAN_TESS_RB_SLOTS     256
+#define PAN_TESS_RB_SLOT_SIZE 128
+#define PAN_TESS_RB_DRAW      0  /* u32[5]: the tessellator's indexed draw */
+#define PAN_TESS_RB_XFB       32 /* struct panlib_tes_xfb_params */
+#define PAN_TESS_RB_XFB_COUNT (PAN_TESS_RB_XFB + 60) /* its count */
+#define PAN_TESS_RB_OFFSETS   96 /* u32[4]: XFB byte offsets at the draw */
+
 struct panfrost_context {
    /* Gallium context */
    struct pipe_context base;
@@ -248,6 +256,23 @@ struct panfrost_context {
       uint32_t first_vertex;
       uint32_t provoking_last;
    } poly;
+
+   /* PATCH: what a tessellated draw produced is only known on the GPU (the
+    * tessellator's index count, and how much of it transform feedback could
+    * write). When the CPU needs it (stream-output offsets, PRIMITIVES_GENERATED
+    * / PRIMITIVES_EMITTED), the draw keeps it in a slot of this CPU-visible
+    * buffer and panfrost_tess_resolve() reads it back, flushing and waiting
+    * only at the points where the value is consumed. */
+   struct {
+      struct panfrost_bo *bo;
+      unsigned num_slots;
+      unsigned prim_queries; /* PRIMITIVES_GENERATED/EMITTED queries running */
+      struct {
+         uint8_t vpp;   /* vertices per tessellated primitive */
+         bool queries;  /* count into prims_generated */
+         bool xfb;      /* advance the targets, count into tf_prims_generated */
+      } slot[PAN_TESS_RB_SLOTS];
+   } tess_rb;
    struct pipe_blend_color blend_color;
    struct panfrost_zsa_state *depth_stencil;
    struct pipe_stencil_ref stencil_ref;
@@ -646,6 +671,12 @@ void panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
                     unsigned flags);
 
 bool panfrost_render_condition_check(struct panfrost_context *ctx);
+
+/* PATCH: tessellation readback (ctx->tess_rb). */
+void panfrost_tess_resolve(struct panfrost_context *ctx);
+int panfrost_tess_rb_alloc(struct panfrost_context *ctx,
+                           struct panfrost_batch *batch, uint8_t vpp,
+                           bool queries, bool xfb);
 
 void panfrost_update_shader_variant(struct panfrost_context *ctx,
                                     mesa_shader_stage type);

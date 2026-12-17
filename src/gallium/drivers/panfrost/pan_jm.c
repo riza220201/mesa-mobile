@@ -695,6 +695,16 @@ jm_emit_tiler_draw(struct mali_draw_packed *out, struct panfrost_batch *batch,
       cfg.flags_0.cull_front_face = polygon && (rast->cull_face & PIPE_FACE_FRONT);
       cfg.flags_0.cull_back_face = polygon && (rast->cull_face & PIPE_FACE_BACK);
       cfg.flags_0.front_face_ccw = rast->front_ccw;
+
+      /* PATCH: the libpoly tessellator always emits its triangles in one
+       * order and the hardware reads its index buffer as is, so the TES
+       * winding (relative to GL's lower-left domain origin) is applied by
+       * flipping the front face, as PanVK v9 and asahi do. Only when the TES
+       * is the hardware vertex shader: behind a geometry shader the TES runs
+       * as compute and poly_load_tes_index swaps the vertices instead. */
+      if (panfrost_hw_vs_stage(ctx) == MESA_SHADER_TESS_EVAL)
+         cfg.flags_0.front_face_ccw ^=
+            !ctx->uncompiled[MESA_SHADER_TESS_EVAL]->tess.ccw;
 #else
       cfg.cull_front_face = polygon && (rast->cull_face & PIPE_FACE_FRONT);
       cfg.cull_back_face = polygon && (rast->cull_face & PIPE_FACE_BACK);
@@ -1109,6 +1119,47 @@ void GENX(jm_launch_gfx_compute_wg)(struct panfrost_batch *batch,
 #endif
 }
 
+/* PATCH: the same graphics-stage compute job (one invocation per workgroup),
+ * queued NOT_STARTED with a placeholder grid: an indirect GS setup
+ * (panlib_gs_setup_indirect, queued in front of it) writes the grid and
+ * promotes it. Returns the job, 0 when there is nothing to run. */
+uint64_t
+GENX(jm_launch_gfx_compute_parked)(struct panfrost_batch *batch,
+                                   mesa_shader_stage stage)
+{
+#if PAN_ARCH == 9
+   PAN_TRACE_FUNC(PAN_TRACE_GL_JM);
+
+   struct panfrost_compiled_shader *cs = batch->ctx->prog[stage];
+   if (!cs || !batch->rsd[stage])
+      return 0;
+
+   struct pan_ptr t = pan_pool_alloc_desc(&batch->pool.base, COMPUTE_JOB);
+   if (!t.cpu)
+      return 0;
+
+   pan_section_pack(t.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
+      cfg.workgroup_size_x = 1;
+      cfg.workgroup_size_y = 1;
+      cfg.workgroup_size_z = 1;
+      cfg.workgroup_count_x = 1;
+      cfg.workgroup_count_y = 1;
+      cfg.workgroup_count_z = 1;
+      jm_emit_shader_env(batch, &cfg.compute, stage, batch->rsd[stage]);
+      cfg.allow_merging_workgroups = cs->info.cs.allow_merging_workgroups;
+      cfg.task_increment = 1;
+      cfg.task_axis = MALI_TASK_AXIS_Z;
+   }
+
+   pan_jc_add_job(&batch->jm.jobs.vtc_jc, MALI_JOB_TYPE_NOT_STARTED, true,
+                  false, 0, 0, &t, false);
+   batch->compute_count++;
+   return t.gpu;
+#else
+   UNREACHABLE("geometry shaders are Valhall JM only");
+#endif
+}
+
 void
 GENX(jm_launch_xfb)(struct panfrost_batch *batch,
                     const struct pipe_draw_info *info, unsigned count)
@@ -1301,7 +1352,8 @@ GENX(jm_launch_tess_draw)(struct panfrost_batch *batch,
                           const struct pipe_draw_info *info,
                           unsigned drawid_offset,
                           const struct pipe_draw_start_count_bias *draw,
-                          unsigned vertex_count, uint64_t out_draw)
+                          unsigned vertex_count, uint64_t out_draw,
+                          uint64_t index_base, unsigned index_size)
 {
 #if PAN_ARCH == 9
    PAN_TRACE_FUNC(PAN_TRACE_GL_JM);
@@ -1313,8 +1365,11 @@ GENX(jm_launch_tess_draw)(struct panfrost_batch *batch,
 
    /* The tessellator's index buffer lives in the device poly heap (the prefix
     * sum allocated it there); the draw's INDICES address is that heap base,
-    * with firstIndex folded in by the indirect helper. */
-   batch->indices = dev->poly_heap->ptr.gpu;
+    * with firstIndex folded in by the indirect helper. The rasterization draw
+    * of a geometry shader after tessellation reads the GS's draw instead
+    * (index_base: the heap again, or the static topology; 0 = not indexed). */
+   (void)dev;
+   batch->indices = index_base;
 
    struct pan_ptr t;
    t = pan_pool_alloc_desc(&batch->pool.base, MALLOC_VERTEX_JOB);
@@ -1328,10 +1383,22 @@ GENX(jm_launch_tess_draw)(struct panfrost_batch *batch,
    /* The indirect helper patches the job header (to MALLOC_VERTEX or NULL)
     * and its counts from the command the tessellator wrote. It runs with no
     * resources of its own; its grid is one. panfrost_launch_precomp queues it
-    * as a COMPUTE job with a job barrier (it comes after the tessellator). */
-   panlib_draw_indexed_indirect_helper(
-      batch, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER, out_draw, t.gpu,
-      dev->poly_heap->ptr.gpu, 4, 0, 0, 0, 0, 0, 0, 0);
+    * as a COMPUTE job with a job barrier (it comes after the tessellator).
+    * Prefetch must be suppressed: the job manager otherwise reads the next
+    * descriptor in the chain - the parked draw - while the helper runs, sees
+    * NOT_STARTED and raises DATA_INVALID_FAULT (0x58) on it, so the draw never
+    * runs even though the helper promotes it (PanVK uses the same flag). */
+   const enum panlib_barrier helper_barrier =
+      (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
+                            PANLIB_BARRIER_JM_SUPPRESS_PREFETCH);
+   if (index_size) {
+      panlib_draw_indexed_indirect_helper(batch, panlib_1d(1), helper_barrier,
+                                          out_draw, t.gpu, index_base,
+                                          index_size, 0, 0, 0, 0, 0, 0, 0);
+   } else {
+      panlib_draw_indirect_helper(batch, panlib_1d(1), helper_barrier,
+                                  out_draw, t.gpu, 0, 0, 0, 0, 0, 0, 0);
+   }
    batch->compute_count++;
    unsigned indirect_dep = batch->jm.jobs.vtc_jc.job_index;
 
@@ -1347,6 +1414,59 @@ GENX(jm_launch_tess_draw)(struct panfrost_batch *batch,
       batch->jm.jobs.vtc_jc.first_tiler_dep1 = prev_tiler_dep;
    }
    batch->jm.jobs.vtc_jc.tiler_dep = batch->jm.jobs.vtc_jc.job_index;
+#else
+   UNREACHABLE("tessellation is Valhall JM only");
+#endif
+}
+
+/* PATCH: transform feedback from a TES that is the draw's hardware vertex
+ * shader (PanVK's launch_tes_xfb_v9). The TES's XFB variant runs as a COMPUTE
+ * job, one invocation per entry of the tessellator's index buffer, so its
+ * size is only known on the GPU: the job is queued NOT_STARTED with a
+ * placeholder grid, and panlib_tes_xfb_setup (queued right before it, behind
+ * a barrier, with prefetch suppressed for the same reason as the parked draw)
+ * clamps the tessellator's count to the room left in the bound buffers and
+ * promotes the job with that grid. The caller has the XFB variant bound as
+ * the TESS_EVAL stage's program, descriptors and uniforms. */
+uint64_t
+GENX(jm_launch_tess_xfb)(struct panfrost_batch *batch, uint64_t xfb_params)
+{
+#if PAN_ARCH == 9
+   PAN_TRACE_FUNC(PAN_TRACE_GL_JM);
+
+   struct pan_ptr t = pan_pool_alloc_desc(&batch->pool.base, COMPUTE_JOB);
+   if (!t.cpu)
+      return 0;
+
+   pan_section_pack(t.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
+      cfg.workgroup_size_x = 1;
+      cfg.workgroup_size_y = 1;
+      cfg.workgroup_size_z = 1;
+
+      /* Placeholder, panlib_gs_patch_job writes the real grid. */
+      cfg.workgroup_count_x = 1;
+      cfg.workgroup_count_y = 1;
+      cfg.workgroup_count_z = 1;
+
+      jm_emit_shader_env(batch, &cfg.compute, MESA_SHADER_TESS_EVAL,
+                         batch->rsd[MESA_SHADER_TESS_EVAL]);
+      cfg.compute.attribute_offset = 0;
+      cfg.allow_merging_workgroups = true;
+      cfg.task_increment = 1;
+      cfg.task_axis = MALI_TASK_AXIS_Z;
+   }
+
+   panlib_tes_xfb_setup(batch, panlib_1d(1),
+                        (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
+                                              PANLIB_BARRIER_JM_SUPPRESS_PREFETCH),
+                        xfb_params);
+   batch->compute_count++;
+   const unsigned setup_dep = batch->jm.jobs.vtc_jc.job_index;
+
+   pan_jc_add_job(&batch->jm.jobs.vtc_jc, MALI_JOB_TYPE_NOT_STARTED, true,
+                  false, setup_dep, 0, &t, false);
+   batch->compute_count++;
+   return t.gpu;
 #else
    UNREACHABLE("tessellation is Valhall JM only");
 #endif

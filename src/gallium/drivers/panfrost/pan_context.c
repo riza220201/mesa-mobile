@@ -620,6 +620,8 @@ panfrost_destroy(struct pipe_context *pipe)
 
    u_printf_destroy(&panfrost->printf.ctx);
    panfrost_bo_unreference(panfrost->printf.bo);
+   if (panfrost->tess_rb.bo)
+      panfrost_bo_unreference(panfrost->tess_rb.bo);
 
    if (panfrost->writers)
       _mesa_hash_table_destroy(panfrost->writers, NULL);
@@ -766,9 +768,13 @@ panfrost_begin_query(struct pipe_context *pipe, struct pipe_query *q)
        * shaders.. */
 
    case PIPE_QUERY_PRIMITIVES_GENERATED:
+      panfrost_tess_resolve(ctx); /* PATCH */
+      ctx->tess_rb.prim_queries++;
       query->start = ctx->prims_generated;
       break;
    case PIPE_QUERY_PRIMITIVES_EMITTED:
+      panfrost_tess_resolve(ctx); /* PATCH */
+      ctx->tess_rb.prim_queries++;
       query->start = ctx->tf_prims_generated;
       break;
 
@@ -811,9 +817,15 @@ panfrost_end_query(struct pipe_context *pipe, struct pipe_query *q)
       break;
    }
    case PIPE_QUERY_PRIMITIVES_GENERATED:
+      panfrost_tess_resolve(ctx); /* PATCH */
+      if (ctx->tess_rb.prim_queries)
+         ctx->tess_rb.prim_queries--;
       query->end = ctx->prims_generated;
       break;
    case PIPE_QUERY_PRIMITIVES_EMITTED:
+      panfrost_tess_resolve(ctx); /* PATCH */
+      if (ctx->tess_rb.prim_queries)
+         ctx->tess_rb.prim_queries--;
       query->end = ctx->tf_prims_generated;
       break;
    case PAN_QUERY_DRAW_CALLS:
@@ -978,6 +990,83 @@ panfrost_stream_output_target_destroy(struct pipe_context *pctx,
    ralloc_free(target);
 }
 
+/* PATCH: a slot for one tessellated draw whose results the CPU will need.
+ * Returns -1 when the buffer cannot be created; the caller then keeps the
+ * draw's results in its batch pool and the CPU counts stay as they were. */
+int
+panfrost_tess_rb_alloc(struct panfrost_context *ctx,
+                       struct panfrost_batch *batch, uint8_t vpp,
+                       bool queries, bool xfb)
+{
+   struct panfrost_device *dev = pan_device(ctx->base.screen);
+
+   if (!ctx->tess_rb.bo) {
+      ctx->tess_rb.bo = panfrost_bo_create(
+         dev, PAN_TESS_RB_SLOTS * PAN_TESS_RB_SLOT_SIZE, 0,
+         "Tessellation readback");
+      if (ctx->tess_rb.bo && !ctx->tess_rb.bo->ptr.cpu &&
+          panfrost_bo_mmap(ctx->tess_rb.bo)) {
+         panfrost_bo_unreference(ctx->tess_rb.bo);
+         ctx->tess_rb.bo = NULL;
+      }
+      if (!ctx->tess_rb.bo)
+         return -1;
+   }
+
+   /* Full: the slots in use belong to batches already queued, not to this
+    * one, so resolving them here would flush the batch being built. */
+   if (ctx->tess_rb.num_slots >= PAN_TESS_RB_SLOTS)
+      return -1;
+
+   unsigned i = ctx->tess_rb.num_slots++;
+   ctx->tess_rb.slot[i].vpp = vpp;
+   ctx->tess_rb.slot[i].queries = queries;
+   ctx->tess_rb.slot[i].xfb = xfb;
+   memset((uint8_t *)ctx->tess_rb.bo->ptr.cpu + i * PAN_TESS_RB_SLOT_SIZE, 0,
+          PAN_TESS_RB_SLOT_SIZE);
+   panfrost_batch_write_bo(batch, ctx->tess_rb.bo);
+   return i;
+}
+
+/* PATCH: fold the GPU-side results of the pending tessellated draws into the
+ * CPU state: stream-output target offsets (in vertices), prims_generated and
+ * tf_prims_generated. Flushes and waits, so it is only called where those
+ * values are consumed: before a draw that writes transform feedback, before a
+ * target change, and around primitive queries. */
+void
+panfrost_tess_resolve(struct panfrost_context *ctx)
+{
+   if (!ctx->tess_rb.num_slots)
+      return;
+
+   panfrost_flush_all_batches(ctx, "Tessellation readback");
+   panfrost_bo_wait(ctx->tess_rb.bo, INT64_MAX, true);
+
+   const uint8_t *base = ctx->tess_rb.bo->ptr.cpu;
+   for (unsigned i = 0; i < ctx->tess_rb.num_slots; i++) {
+      const uint8_t *slot = base + i * PAN_TESS_RB_SLOT_SIZE;
+      const unsigned vpp = MAX2(ctx->tess_rb.slot[i].vpp, 1);
+      const uint32_t index_count =
+         *(const uint32_t *)(slot + PAN_TESS_RB_DRAW);
+      const uint32_t written =
+         *(const uint32_t *)(slot + PAN_TESS_RB_XFB_COUNT);
+
+      if (ctx->tess_rb.slot[i].queries)
+         ctx->prims_generated += index_count / vpp;
+
+      if (ctx->tess_rb.slot[i].xfb) {
+         ctx->tf_prims_generated += written / vpp;
+         for (unsigned t = 0; t < ctx->streamout.num_targets; ++t) {
+            if (ctx->streamout.targets[t])
+               pan_so_target(ctx->streamout.targets[t])->offset += written;
+         }
+         ctx->dirty |= PAN_DIRTY_SO;
+      }
+   }
+
+   ctx->tess_rb.num_slots = 0;
+}
+
 static void
 panfrost_set_stream_output_targets(struct pipe_context *pctx,
                                    unsigned num_targets,
@@ -987,6 +1076,9 @@ panfrost_set_stream_output_targets(struct pipe_context *pctx,
 {
    struct panfrost_context *ctx = pan_context(pctx);
    struct panfrost_streamout *so = &ctx->streamout;
+
+   /* PATCH: pending tessellated draws advance the targets bound now. */
+   panfrost_tess_resolve(ctx);
 
    assert(num_targets <= ARRAY_SIZE(so->targets));
 
