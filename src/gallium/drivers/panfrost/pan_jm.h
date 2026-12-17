@@ -62,6 +62,29 @@ void GENX(jm_emit_fbds)(struct panfrost_batch *batch, struct pan_fb_info *fb,
 void GENX(jm_emit_fragment_job)(struct panfrost_batch *batch,
                                 const struct pan_fb_info *pfb);
 
+/* PATCH: run the compute program currently bound to a graphics stage's slot
+ * (libpoly's software vertex shader, a geometry shader's MAIN program) as a
+ * COMPUTE job in the vertex/tiler chain, x * y one-invocation workgroups,
+ * with that stage's resources. Valhall only. */
+void GENX(jm_launch_gfx_compute)(struct panfrost_batch *batch,
+                                 mesa_shader_stage stage, unsigned x,
+                                 unsigned y);
+/* PATCH: the same with a non-1 workgroup size (a tessellation control shader's
+ * patch). */
+void GENX(jm_launch_gfx_compute_wg)(struct panfrost_batch *batch,
+                                    mesa_shader_stage stage, unsigned wg_x,
+                                    unsigned x, unsigned y);
+
+/* PATCH: the indexed indirect draw a tessellated draw ends in: a
+ * MALLOC_VERTEX job parked as NOT_STARTED, patched at execution time by
+ * panlib_draw_indexed_indirect_helper from the command the tessellator wrote.
+ * `index_size` is the heap index size (4) and `indices` the heap base. */
+void GENX(jm_launch_tess_draw)(struct panfrost_batch *batch,
+                               const struct pipe_draw_info *info,
+                               unsigned drawid_offset,
+                               const struct pipe_draw_start_count_bias *draw,
+                               unsigned vertex_count, uint64_t out_draw);
+
 void GENX(jm_launch_xfb)(struct panfrost_batch *batch,
                          const struct pipe_draw_info *info, unsigned count);
 

@@ -47,7 +47,9 @@
 bool
 panfrost_writes_point_size(struct panfrost_context *ctx)
 {
-   struct panfrost_compiled_shader *vs = ctx->prog[MESA_SHADER_VERTEX];
+   /* PATCH: the hardware vertex shader (a geometry shader's RAST program
+    * when one is bound). */
+   struct panfrost_compiled_shader *vs = panfrost_hw_vs(ctx);
    assert(vs != NULL);
 
    return vs->info.vs.writes_point_size && ctx->active_prim == MESA_PRIM_POINTS;
@@ -464,7 +466,7 @@ panfrost_set_viewport_states(struct pipe_context *pipe, unsigned start_slot,
 {
    struct panfrost_context *ctx = pan_context(pipe);
 
-   /* PATCH (pan_gs.h): the emulated geometry stage can pick a viewport per primitive through
+   /* PATCH: a geometry shader can pick a viewport per primitive through
     * gl_ViewportIndex, so keep the whole array. Draws that predate this change only ever set
     * slot 0. */
    for (unsigned i = 0; i < num_viewports; i++) {
@@ -899,7 +901,7 @@ panfrost_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
    return true;
 }
 
-/* PATCH (pan_gs.h): tessellation state. The patch size and the default levels are read when the
+/* PATCH: tessellation state (not used until tessellation is ported). The patch size and the default levels are read when the
  * tess control/eval emulation prepares a draw; the state tracker sets them per pipeline. */
 static void
 panfrost_set_patch_vertices(struct pipe_context *pipe, uint8_t patch_vertices)

@@ -486,13 +486,22 @@ pan_nir_lower_mediump_io(nir_shader *nir)
 
    switch (nir->info.stage) {
    case MESA_SHADER_VERTEX:
+      /* PATCH: only outputs a fragment shader reads directly. In front of a
+       * geometry or tessellation shader they go to memory through libpoly
+       * (poly_nir_lower_vs_before_gs stores each component at its own bit
+       * size in a 4-byte slot) and are read back at 32 bits, so a 16-bit
+       * store would be read as garbage. Same filter as radeonsi's. */
+      if (nir->info.next_stage == MESA_SHADER_GEOMETRY ||
+          nir->info.next_stage == MESA_SHADER_TESS_CTRL)
+         return;
       modes = nir_var_shader_out;
       break;
    case MESA_SHADER_FRAGMENT:
       modes = nir_var_shader_in;
       break;
    default:
-      assert(!"Unsupported shader");
+      /* PATCH: nir_lower_io calls this for every linked stage; the geometry
+       * and tessellation stages keep 32-bit IO. */
       return;
    }
 

@@ -164,6 +164,14 @@ struct panfrost_device {
 
    struct panfrost_bo *sample_positions;
 
+   /* PATCH: the bump heap libpoly's tessellator (and the GS output index
+    * buffers) allocate from, shared across contexts like PanVK's poly heap.
+    * poly_heap_state holds `struct poly_heap` (base/bottom/size) in
+    * host-visible GPU memory; the heap itself is CPU-invisible and grows on
+    * fault. NULL until a tessellated draw needs it. */
+   struct panfrost_bo *poly_heap;
+   struct panfrost_bo *poly_heap_state;
+
    struct panfrost_precomp_cache *precomp_cache;
 };
 
@@ -212,6 +220,11 @@ panfrost_device_kmod_version_minor(const struct panfrost_device *dev)
 }
 
 int panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev);
+
+/* PATCH: allocate the device poly heap on first use (libpoly's tessellator and
+ * the geometry shader's dynamic index buffers allocate from it). Returns false
+ * when allocation fails. */
+bool panfrost_device_init_poly_heap(struct panfrost_device *dev);
 
 #ifdef HAVE_PAN_KMOD_KBASE
 int panfrost_open_device_kbase(void *memctx, const char *path,

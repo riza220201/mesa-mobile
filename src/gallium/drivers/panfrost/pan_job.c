@@ -932,6 +932,12 @@ panfrost_batch_adjust_stack_size(struct panfrost_batch *batch)
       batch->stack_size = MAX3(batch->stack_size,
                                ss ? ss->info.tls_size : 0,
                                xfb_ss ? xfb_ss->info.tls_size : 0);
+
+      /* PATCH: a geometry shader's MAIN program runs as a compute job too. */
+      struct panfrost_compiled_shader *main_ss =
+         ctx->uncompiled[i] ? ctx->uncompiled[i]->gs.main_cs : NULL;
+      if (main_ss)
+         batch->stack_size = MAX2(batch->stack_size, main_ss->info.tls_size);
    }
 }
 
@@ -1000,6 +1006,9 @@ panfrost_batch_skip_rasterization(struct panfrost_batch *batch)
    struct panfrost_context *ctx = batch->ctx;
    struct pipe_rasterizer_state *rast = (void *)ctx->rasterizer;
 
+   /* PATCH: the hardware vertex shader's descriptor (a geometry shader's
+    * RAST program when one is bound: the vertex shader in front of it may be
+    * empty, its outputs folded into the geometry shader by the linker). */
    return (rast->rasterizer_discard || batch->scissor_culls_everything ||
-           !batch->rsd[MESA_SHADER_VERTEX]);
+           !batch->rsd[panfrost_hw_vs_stage(ctx)]);
 }

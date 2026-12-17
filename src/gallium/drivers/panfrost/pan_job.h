@@ -122,6 +122,10 @@ struct panfrost_batch {
    /* Vertex count */
    uint32_t vertex_count;
 
+   /* PATCH: set once this batch reset the device poly heap (struct poly_heap's
+    * bottom), by the batch's first tessellated draw. */
+   bool reset_poly_heap;
+
    /* Tiler context */
    struct pan_tiler_context tiler_ctx;
 

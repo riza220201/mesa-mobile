@@ -76,6 +76,19 @@ sysval_for_intrinsic(unsigned arch, nir_intrinsic_instr *intr, unsigned *offset)
       *offset = 8;
       return PAN_SYSVAL_VERTEX_INSTANCE_OFFSETS;
 
+   /* PATCH: libpoly geometry/tessellation shaders (panfrost_launch_gs_prerast,
+    * panfrost_launch_tess). The first vertex only appears in the software
+    * vertex shader's index fetch. */
+   case nir_intrinsic_load_vertex_param_buffer_poly:
+      return PAN_SYSVAL_POLY;
+   case nir_intrinsic_load_geometry_param_buffer_poly:
+      *offset = 8;
+      return PAN_SYSVAL_POLY;
+   case nir_intrinsic_load_tess_param_buffer_poly:
+      return PAN_SYSVAL_POLY_TESS;
+   case nir_intrinsic_load_first_vertex:
+      return PAN_SYSVAL_POLY_DRAW;
+
    case nir_intrinsic_load_draw_id:
       if (arch >= 10)
          return ~0;

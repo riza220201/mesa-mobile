@@ -52,6 +52,10 @@
 #include "pan_precomp.h"
 #endif
 
+#include "poly/geometry.h"   /* PATCH: libpoly geometry/tessellation shaders */
+#include "poly/nir/poly_nir.h"
+#include "poly/tessellator.h"
+
 /* JOBX() is used to select the job backend helpers to call from generic
  * functions. */
 #if PAN_ARCH <= 9
@@ -980,7 +984,13 @@ panfrost_emit_vertex_data(struct panfrost_batch *batch)
    struct panfrost_context *ctx = batch->ctx;
    struct panfrost_vertex_state *vtx = ctx->vertex;
 
-   return pan_pool_upload_aligned(&batch->pool.base, vtx->attributes,
+   /* PATCH: behind a geometry shader the vertex shader runs as compute and
+    * fetches instance-rate attributes by an index it computes. */
+   const void *attributes = ctx->uncompiled[MESA_SHADER_GEOMETRY]
+                               ? vtx->attributes_sw
+                               : vtx->attributes;
+
+   return pan_pool_upload_aligned(&batch->pool.base, attributes,
                                   vtx->num_elements * pan_size(ATTRIBUTE),
                                   pan_alignment(ATTRIBUTE));
 }
@@ -1427,6 +1437,16 @@ panfrost_upload_sysvals(struct panfrost_batch *batch, void *ptr_cpu,
          break;
       case PAN_SYSVAL_PRINTF_BUFFER:
          uniforms[i].du[0] = batch->ctx->printf.bo->ptr.gpu;
+         break;
+      case PAN_SYSVAL_POLY:
+         uniforms[i].du[0] = batch->ctx->poly.vertex_params;
+         uniforms[i].du[1] = batch->ctx->poly.geometry_params;
+         break;
+      case PAN_SYSVAL_POLY_TESS:
+         uniforms[i].du[0] = batch->ctx->poly.tess_params;
+         break;
+      case PAN_SYSVAL_POLY_DRAW:
+         uniforms[i].u[0] = batch->ctx->poly.first_vertex;
          break;
       default:
          assert(0);
@@ -3159,8 +3179,9 @@ panfrost_update_streamout_offsets(struct panfrost_context *ctx)
 static uint64_t
 panfrost_val_emit_varying_descriptors(struct panfrost_batch *batch)
 {
-   struct panfrost_compiled_shader *vs =
-      batch->ctx->prog[MESA_SHADER_VERTEX];
+   /* PATCH: the layout of the hardware vertex shader, a geometry shader's
+    * RAST program when one is bound. */
+   struct panfrost_compiled_shader *vs = panfrost_hw_vs(batch->ctx);
    struct panfrost_compiled_shader *fs =
       batch->ctx->prog[MESA_SHADER_FRAGMENT];
 
@@ -3393,6 +3414,531 @@ panfrost_launch_xfb(struct panfrost_batch *batch,
    batch->nr_uniform_buffers[MESA_SHADER_VERTEX] = saved_nr_ubos;
 }
 
+/* PATCH: the primitive the tiler draws: a geometry shader's output primitive
+ * when one is bound, else the tessellated primitive when tessellation is (the
+ * index buffer the tessellator wrote covers domain points). */
+static enum mesa_prim
+panfrost_rast_prim(struct panfrost_context *ctx, enum mesa_prim prim)
+{
+   struct panfrost_uncompiled_shader *gs = ctx->uncompiled[MESA_SHADER_GEOMETRY];
+
+   if (gs)
+      return ((const struct poly_gs_info *)gs->gs.info)->mode;
+
+   struct panfrost_uncompiled_shader *tes = ctx->uncompiled[MESA_SHADER_TESS_EVAL];
+   if (tes) {
+      if (tes->tess.point_mode)
+         return MESA_PRIM_POINTS;
+      if (tes->tess.prim == TESS_PRIMITIVE_ISOLINES)
+         return MESA_PRIM_LINES;
+      return MESA_PRIM_TRIANGLES;
+   }
+
+   return prim;
+}
+
+#if PAN_ARCH == 9
+/*
+ * PATCH: geometry shaders through libpoly (pan_shader.c), the direct-draw path
+ * of PanVK's launch_gs_v9 on the same silicon. This half allocates the vertex
+ * records, the geometry parameters and the output index buffer, fills in the
+ * parameters and points the POLY sysvals at them; it runs before the stages'
+ * state is emitted so their sysvals pick the pointers up. out_info and
+ * out_draw become the rasterization draw over out_indices. Returns false when there is
+ * nothing to draw.
+ */
+static bool
+panfrost_prepare_gs(struct panfrost_batch *batch,
+                    const struct pipe_draw_info *info,
+                    const struct pipe_draw_start_count_bias *draw,
+                    struct pipe_draw_info *out_info,
+                    struct pipe_draw_start_count_bias *out_draw,
+                    uint64_t *out_indices)
+{
+   struct panfrost_context *ctx = batch->ctx;
+   const struct panfrost_uncompiled_shader *vs =
+      ctx->uncompiled[MESA_SHADER_VERTEX];
+   const struct panfrost_uncompiled_shader *gs =
+      ctx->uncompiled[MESA_SHADER_GEOMETRY];
+   const struct poly_gs_info *gsi = gs->gs.info;
+   const enum mesa_prim in_prim = info->mode;
+
+   if (info->index_size && info->primitive_restart &&
+       in_prim != u_decomposed_prim(in_prim))
+      mesa_logw_once("panfrost: primitive restart in front of a geometry "
+                     "shader is not supported yet");
+
+   if (!u_decomposed_prims_for_vertices(in_prim, draw->count))
+      return false;
+
+   /* The vertex records: written by the software vertex shader at the layout
+    * of these outputs (panfrost_lower_sw_vs), read by MAIN and RAST. */
+   const uint32_t one[3] = {1, 1, 1};
+   const uint64_t vs_outputs = vs->nir->info.outputs_written;
+   struct poly_vertex_params vp;
+   poly_vertex_params_init(&vp, vs_outputs, one);
+
+   if (info->index_size) {
+      /* panfrost_draw_get_vertex_count put the draw's first index here. */
+      vp.index_buffer = batch->indices;
+      vp.index_size_B = info->index_size;
+      vp.index_buffer_range_el = draw->count;
+   }
+
+   poly_vertex_params_set_draw(&vp, draw->count, info->instance_count);
+
+   const uint64_t records_size =
+      poly_tcs_in_size(draw->count * info->instance_count, vs_outputs);
+   struct pan_ptr records =
+      pan_pool_alloc_aligned(&batch->pool.base, MAX2(records_size, 16), 16);
+   if (!records.cpu)
+      return false;
+   vp.output_buffer = records.gpu;
+
+   /* The vertex parameters, then the instance divisor of every vertex
+    * element (0 = per vertex) for panfrost_lower_sw_vs_input. */
+   struct pan_ptr vp_ptr = pan_pool_alloc_aligned(
+      &batch->pool.base, sizeof(vp) + 4 * PIPE_MAX_ATTRIBS, 8);
+   if (!vp_ptr.cpu)
+      return false;
+   memcpy(vp_ptr.cpu, &vp, sizeof(vp));
+   uint32_t *divisors = (uint32_t *)((uint8_t *)vp_ptr.cpu + sizeof(vp));
+   for (unsigned i = 0; i < PIPE_MAX_ATTRIBS; i++)
+      divisors[i] = i < ctx->vertex->num_elements
+                       ? ctx->vertex->pipe[i].instance_divisor
+                       : 0;
+   const uint64_t vp_gpu = vp_ptr.gpu;
+
+   /* The geometry parameters, then the provoking-vertex word and the sink. */
+   const size_t gp_size =
+      sizeof(struct poly_geometry_params) + PAN_POLY_GP_EXTRA_SIZE;
+   struct pan_ptr gp_ptr = pan_pool_alloc_aligned(&batch->pool.base, gp_size, 16);
+   if (!gp_ptr.cpu)
+      return false;
+   memset(gp_ptr.cpu, 0, gp_size);
+
+   const uint64_t extra = gp_ptr.gpu + sizeof(struct poly_geometry_params);
+   const uint64_t sink = extra + PAN_POLY_GP_STATS;
+
+   struct poly_geometry_params params;
+   poly_geometry_params_init(&params, in_prim, one);
+   params.flat_outputs = 0;
+   for (unsigned i = 0; i < POLY_MAX_SO_BUFFERS; ++i) {
+      params.xfb_offs_ptrs[i] = sink;
+      params.xfb_base_original[i] = sink;
+      params.xfb_size[i] = 0;
+   }
+   for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i) {
+      params.xfb_prims_generated_counter[i] = sink + 32;
+      params.prims_generated_counter[i] = sink + 40;
+      params.xfb_overflow[i] = sink + 48;
+   }
+   params.xfb_any_overflow = sink + 56;
+   params.count_buffer_stride = gsi->count_words * 4;
+
+   poly_geometry_params_set_draw(&params, in_prim, gsi->shape,
+                                 gsi->max_indices, draw->count,
+                                 info->instance_count);
+
+   if (params.count_buffer_stride) {
+      /* Only the transform-feedback path (not wired up) needs whole counts;
+       * MAIN alone writes into a scratch slot. */
+      struct pan_ptr cb = pan_pool_alloc_aligned(&batch->pool.base, 16, 16);
+      if (!cb.cpu)
+         return false;
+      memset(cb.cpu, 0, 16);
+      params.count_buffer = cb.gpu;
+   }
+
+   const uint32_t index_count = params.draw.index_count;
+   const uint32_t instance_count = params.draw.instance_count;
+   if (!index_count || !instance_count)
+      return false;
+
+   uint64_t ib = 0;
+   const unsigned index_size = poly_gs_index_size(gsi->shape);
+   if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      struct pan_ptr p = pan_pool_alloc_aligned(&batch->pool.base,
+                                                (size_t)index_count * 4, 64);
+      if (!p.cpu)
+         return false;
+      ib = p.gpu;
+      params.output_index_buffer = ib;
+   } else if (gsi->shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+      struct pan_ptr p = pan_pool_alloc_aligned(&batch->pool.base,
+                                                sizeof(gsi->topology), 64);
+      if (!p.cpu)
+         return false;
+      memcpy(p.cpu, gsi->topology, sizeof(gsi->topology));
+      ib = p.gpu;
+      params.output_index_buffer = ib;
+   }
+
+   memcpy(gp_ptr.cpu, &params, sizeof(params));
+   *(uint32_t *)((uint8_t *)gp_ptr.cpu + sizeof(params) +
+                 PAN_POLY_GP_PROVOKING_LAST) =
+      !ctx->rasterizer->base.flatshade_first;
+
+   ctx->poly.vertex_params = vp_gpu;
+   ctx->poly.geometry_params = gp_ptr.gpu;
+
+   *out_info = (struct pipe_draw_info){
+      .mode = gsi->mode,
+      .index_size = ib ? index_size : 0,
+      .primitive_restart = ib != 0,
+      .restart_index = index_size == 1 ? 0xff : 0xffffffff,
+      .instance_count = instance_count,
+   };
+   *out_draw = (struct pipe_draw_start_count_bias){
+      .start = 0,
+      .count = index_count,
+      .index_bias = 0,
+   };
+   *out_indices = ib;
+   return true;
+}
+
+/* PATCH: the other half: the vertex shader (its software variant, whose
+ * descriptor and sysvals panfrost_update_shader_state already emitted) and
+ * MAIN as compute jobs, each behind a job barrier. MAIN runs with the geometry
+ * stage's resources, swapped in for the RAST program the way panfrost_launch_xfb
+ * swaps the transform feedback program in, then RAST's state comes back for the
+ * draw. */
+static void
+panfrost_launch_gs_prerast(struct panfrost_batch *batch,
+                           const struct pipe_draw_info *info,
+                           const struct pipe_draw_start_count_bias *draw)
+{
+   struct panfrost_context *ctx = batch->ctx;
+   const mesa_shader_stage st = MESA_SHADER_GEOMETRY;
+   struct panfrost_uncompiled_shader *gs = ctx->uncompiled[st];
+
+   /* Either program can be empty (no binary, no descriptor): a vertex shader
+    * whose outputs the linker folded into the geometry shader, a MAIN with a
+    * static output topology and no index buffer to write. Nothing to run. */
+   if (batch->rsd[MESA_SHADER_VERTEX]) {
+      JOBX(launch_gfx_compute)(batch, MESA_SHADER_VERTEX, draw->count,
+                               info->instance_count);
+      batch->compute_count++;
+   }
+
+   if (!gs->gs.main_cs->bin.gpu)
+      return;
+
+   struct panfrost_compiled_shader *rast = ctx->prog[st];
+   uint64_t saved_rsd = batch->rsd[st];
+   uint64_t saved_ubo = batch->uniform_buffers[st];
+   uint64_t saved_push = batch->push_uniforms[st];
+   unsigned saved_nr_push = batch->nr_push_uniforms[st];
+   unsigned saved_nr_ubos = batch->nr_uniform_buffers[st];
+
+   ctx->prog[st] = gs->gs.main_cs;
+   batch->rsd[st] = panfrost_emit_compute_shader_meta(batch, st);
+   batch->uniform_buffers[st] = panfrost_emit_const_buf(
+      batch, st, &batch->nr_uniform_buffers[st], &batch->push_uniforms[st],
+      &batch->nr_push_uniforms[st]);
+
+   JOBX(launch_gfx_compute)(batch, st,
+                            u_decomposed_prims_for_vertices(info->mode,
+                                                            draw->count),
+                            info->instance_count);
+   batch->compute_count++;
+
+   ctx->prog[st] = rast;
+   batch->rsd[st] = saved_rsd;
+   batch->uniform_buffers[st] = saved_ubo;
+   batch->push_uniforms[st] = saved_push;
+   batch->nr_push_uniforms[st] = saved_nr_push;
+   batch->nr_uniform_buffers[st] = saved_nr_ubos;
+}
+#endif
+
+#if PAN_ARCH == 9
+/*
+ * PATCH: tessellation through libpoly, the v9 JM port of PanVK's
+ * launch_tess_v9 (panvk/jm/panvk_vX_cmd_draw.c). The API vertex shader (its
+ * software variant) and the TCS run as COMPUTE jobs, then the libpoly
+ * tessellator counts, prefix-sums and writes the domain points plus an index
+ * buffer and one indexed indirect draw, and that draw runs the TES as its
+ * hardware vertex shader. Every job carries the JM job barrier. Indirect draws
+ * with tessellation are not supported (the CPU expands them into direct draws
+ * before this).
+ *
+ * This half allocates the per-draw storage (TCS patch buffer, coord
+ * allocations, per-patch counts, the out draw, the TES records), fills in the
+ * tessellation parameters and points the POLY/POLY_TESS sysvals at them. It
+ * runs before the stage state is emitted so their sysvals pick the pointers up.
+ */
+static bool
+panfrost_prepare_tess(struct panfrost_batch *batch,
+                      const struct pipe_draw_info *info,
+                      const struct pipe_draw_start_count_bias *draw,
+                      struct pipe_draw_info *out_info,
+                      struct pipe_draw_start_count_bias *out_draw,
+                      uint64_t *out_draws)
+{
+   struct panfrost_context *ctx = batch->ctx;
+   struct panfrost_device *dev = pan_device(batch->ctx->base.screen);
+   struct panfrost_uncompiled_shader *vs = ctx->uncompiled[MESA_SHADER_VERTEX];
+   struct panfrost_uncompiled_shader *tcs = ctx->uncompiled[MESA_SHADER_TESS_CTRL];
+   struct panfrost_uncompiled_shader *tes = ctx->uncompiled[MESA_SHADER_TESS_EVAL];
+   if (!tes)
+      return false;
+
+   /* The poly heap (tessellator allocations live in it). */
+   if (!dev->poly_heap && !panfrost_device_init_poly_heap(dev))
+      return false;
+
+   panfrost_batch_write_bo(batch, dev->poly_heap);
+   panfrost_batch_write_bo(batch, dev->poly_heap_state);
+
+   /* Reset the bump pointer once per batch, before its first tessellated
+    * draw: a GPU write, so it is ordered against every job of the previous
+    * batch still reading the heap (PanVK's reset_poly_heap_once). */
+   if (!batch->reset_poly_heap) {
+      panlib_fill_scalar(batch, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
+                         dev->poly_heap_state->ptr.gpu + 8, 0);
+      batch->compute_count++;
+      batch->reset_poly_heap = true;
+   }
+
+   const unsigned patch_size = ctx->patch_vertices;
+   if (!patch_size)
+      return false;
+
+   const unsigned in_patches = draw->count / patch_size;
+   if (!in_patches)
+      return false;
+
+   const unsigned unrolled_patches = in_patches * info->instance_count;
+
+   /* Tessellation parameters. A TES may be linked without a TCS in GL, where
+    * the state tracker fills in the defaults; the TCS, when there is one,
+    * writes the patch. */
+   const unsigned tcs_output_patch_size =
+      tcs ? tcs->tess.output_patch_size : patch_size;
+   const unsigned tcs_stride_el =
+      tcs ? tcs->tess.output_stride / 4 : 0;
+   const unsigned output_patch_size =
+      tcs ? tcs->tess.output_patch_size
+          : MAX2(tes->tess.output_patch_size, patch_size);
+
+   /* Per-patch storage: the TCS output buffer (patch constants and per-vertex
+    * outputs), the coord allocations, the per-patch counts and the out draw. */
+   uint64_t alloc = 0;
+   const uint64_t tcs_out_offs = alloc;
+   alloc += (uint64_t)unrolled_patches * tcs_stride_el * 4;
+   const uint64_t coord_allocs_offs = alloc;
+   alloc += (uint64_t)unrolled_patches * sizeof(uint32_t);
+   const uint64_t counts_offs = alloc;
+   alloc += (uint64_t)unrolled_patches * sizeof(uint32_t);
+   const uint64_t draw_offs = alloc;
+   alloc += sizeof(struct poly_indirect_draw);
+   alloc = ALIGN_POT(alloc, 64);
+
+   struct pan_ptr storage =
+      pan_pool_alloc_aligned(&batch->pool.base, alloc, 64);
+   if (!storage.cpu)
+      return false;
+   memset(storage.cpu, 0, alloc);
+
+   /* The software vertex shader's records, read by the TCS (or, with no TCS,
+    * by nothing: the TES reads the patch buffer). */
+   const uint64_t vs_outputs = vs->nir->info.outputs_written;
+   const uint64_t vs_output_size =
+      poly_tcs_in_size(draw->count * info->instance_count, vs_outputs);
+   struct pan_ptr vs_output =
+      pan_pool_alloc_aligned(&batch->pool.base, MAX2(vs_output_size, 16), 16);
+   if (!vs_output.cpu)
+      return false;
+
+   const uint32_t one[3] = {1, 1, 1};
+   struct poly_vertex_params vp;
+   poly_vertex_params_init(&vp, vs_outputs, one);
+
+   if (info->index_size) {
+      /* panfrost_draw_get_vertex_count put the draw's first index here. */
+      vp.index_buffer = batch->indices;
+      vp.index_size_B = info->index_size;
+      vp.index_buffer_range_el = draw->count;
+   }
+
+   poly_vertex_params_set_draw(&vp, draw->count, info->instance_count);
+   vp.output_buffer = vs_output.gpu;
+
+   /* The vertex parameters, then the instance divisor of every vertex element
+    * (0 = per vertex) for panfrost_lower_sw_vs_input. */
+   struct pan_ptr vp_ptr = pan_pool_alloc_aligned(
+      &batch->pool.base, sizeof(vp) + 4 * PIPE_MAX_ATTRIBS, 8);
+   if (!vp_ptr.cpu)
+      return false;
+   memcpy(vp_ptr.cpu, &vp, sizeof(vp));
+   uint32_t *divisors = (uint32_t *)((uint8_t *)vp_ptr.cpu + sizeof(vp));
+   for (unsigned i = 0; i < PIPE_MAX_ATTRIBS; i++)
+      divisors[i] = i < ctx->vertex->num_elements
+                       ? ctx->vertex->pipe[i].instance_divisor
+                       : 0;
+
+   /* The tessellation parameters. */
+   struct poly_tess_params tp = {
+      .tcs_per_vertex_outputs = tcs ? tcs->tess.per_vertex_outputs : 0,
+      .input_patch_size = patch_size,
+      .output_patch_size = output_patch_size,
+      .tcs_patch_constants = tcs ? tcs->tess.nr_patch_outputs : 0,
+      .patches_per_instance = in_patches,
+      .tcs_stride_el = tcs_stride_el,
+      .nr_patches = unrolled_patches,
+      .partitioning = POLY_TESS_PARTITIONING_FRACTIONAL_EVEN,
+      .points_mode = tes->tess.point_mode,
+      .isolines = tes->tess.prim == TESS_PRIMITIVE_ISOLINES,
+      .ccw = 0,
+   };
+
+   /* The tessellator always produces clockwise triangles; swap in the TES
+    * dynamically when the TES declares ccw (as PanVK/asahi). */
+   if (!tp.points_mode && tes->tess.prim != TESS_PRIMITIVE_ISOLINES)
+      tp.ccw = tes->tess.ccw;
+
+   switch (tes->tess.spacing) {
+   case TESS_SPACING_EQUAL:
+      tp.partitioning = POLY_TESS_PARTITIONING_INTEGER;
+      break;
+   case TESS_SPACING_FRACTIONAL_ODD:
+      tp.partitioning = POLY_TESS_PARTITIONING_FRACTIONAL_ODD;
+      break;
+   default:
+      tp.partitioning = POLY_TESS_PARTITIONING_FRACTIONAL_EVEN;
+      break;
+   }
+
+   /* Default levels for the no-TCS case (GL_PATCH_DEFAULT_*), which the
+    * passthrough would produce. */
+   memcpy(tp.tess_level_outer_default, ctx->default_outer_level,
+          sizeof(tp.tess_level_outer_default));
+   memcpy(tp.tess_level_inner_default, ctx->default_inner_level,
+          sizeof(tp.tess_level_inner_default));
+
+   /* poly_tess_params::heap points at the host-visible struct poly_heap
+    * (base/bottom/size); the domain points the tessellator allocates from it
+    * are indexed off that heap's base. */
+   tp.heap = dev->poly_heap_state->ptr.gpu;
+   tp.patch_coord_buffer = dev->poly_heap->ptr.gpu;
+   tp.tcs_buffer = storage.gpu + tcs_out_offs;
+   tp.coord_allocs = storage.gpu + coord_allocs_offs;
+   tp.counts = storage.gpu + counts_offs;
+   tp.out_draws = storage.gpu + draw_offs;
+   tp.index_buffer = 0; /* the prefix sum allocates it in the heap */
+   tp.statistic = 0;
+
+   struct pan_ptr tp_ptr =
+      pan_pool_alloc_aligned(&batch->pool.base, sizeof(tp), 8);
+   if (!tp_ptr.cpu)
+      return false;
+   memcpy(tp_ptr.cpu, &tp, sizeof(tp));
+
+   ctx->poly.vertex_params = vp_ptr.gpu;
+   ctx->poly.tess_params = tp_ptr.gpu;
+   ctx->poly.first_vertex = info->index_size ? draw->index_bias : draw->start;
+
+   /* The TES reads its inputs from the patch buffer through the tess params,
+    * and is shaded once per index the tessellator wrote. */
+   *out_info = (struct pipe_draw_info){
+      .mode = tp.points_mode ? MESA_PRIM_POINTS
+              : tp.isolines    ? MESA_PRIM_LINES
+                               : MESA_PRIM_TRIANGLES,
+      .index_size = 4,
+      .instance_count = 1,
+   };
+   *out_draw = (struct pipe_draw_start_count_bias){.start = 0, .count = 0};
+   *out_draws = storage.gpu + draw_offs;
+   return true;
+}
+
+/* PATCH: the compute side of a tessellated draw, right after
+ * panfrost_prepare_tess: the software VS, then the TCS once per patch, then the
+ * tessellator's count / prefix-sum / with-counts passes. Each job is behind a
+ * job barrier, so the chain is ordered; the draw that follows waits on the last
+ * of them. */
+static void
+panfrost_launch_tess(struct panfrost_batch *batch,
+                     const struct pipe_draw_info *info,
+                     const struct pipe_draw_start_count_bias *draw)
+{
+   struct panfrost_context *ctx = batch->ctx;
+   struct panfrost_uncompiled_shader *tcs = ctx->uncompiled[MESA_SHADER_TESS_CTRL];
+   struct panfrost_uncompiled_shader *tes = ctx->uncompiled[MESA_SHADER_TESS_EVAL];
+   const unsigned patch_size = ctx->patch_vertices;
+   const unsigned in_patches = draw->count / patch_size;
+   const unsigned patches = in_patches * info->instance_count;
+   const uint64_t params = ctx->poly.tess_params;
+
+   /* The vertex shader: libpoly's software one, one invocation per vertex and
+    * instance. Nothing to run when the linker folded every output into the
+    * TCS (no binary, no descriptor). */
+   if (batch->rsd[MESA_SHADER_VERTEX]) {
+      JOBX(launch_gfx_compute)(batch, MESA_SHADER_VERTEX, draw->count,
+                               info->instance_count);
+      batch->compute_count++;
+   }
+
+   /* The TCS: a compute program, one workgroup per patch (one invocation per
+    * output vertex). ctx->prog[TCS] already is the compute program
+    * (panfrost_create_tess turned the CSO into one), and
+    * panfrost_update_shader_state emitted its descriptor and sysvals. */
+   if (batch->rsd[MESA_SHADER_TESS_CTRL]) {
+      JOBX(launch_gfx_compute_wg)(batch, MESA_SHADER_TESS_CTRL,
+                                  tcs->tess.output_patch_size, in_patches,
+                                  info->instance_count);
+      batch->compute_count++;
+   }
+
+   /* The tessellator: count the domain points per patch, prefix-sum them into
+    * an index allocation, then tessellate with the counts. */
+   const uint32_t tess_grid = DIV_ROUND_UP(patches, 64);
+
+   switch (tes->tess.prim) {
+   case TESS_PRIMITIVE_ISOLINES:
+      panlib_tess_isoline(batch, panlib_1d(tess_grid),
+                          PANLIB_BARRIER_JM_BARRIER, params,
+                          POLY_TESS_MODE_COUNT);
+      break;
+   case TESS_PRIMITIVE_TRIANGLES:
+      panlib_tess_tri(batch, panlib_1d(tess_grid), PANLIB_BARRIER_JM_BARRIER,
+                      params, POLY_TESS_MODE_COUNT);
+      break;
+   case TESS_PRIMITIVE_QUADS:
+      panlib_tess_quad(batch, panlib_1d(tess_grid), PANLIB_BARRIER_JM_BARRIER,
+                       params, POLY_TESS_MODE_COUNT);
+      break;
+   default:
+      UNREACHABLE("invalid tessellation primitive mode");
+   }
+   batch->compute_count++;
+
+   panlib_prefix_sum_tess(batch, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER, params);
+   batch->compute_count++;
+
+   switch (tes->tess.prim) {
+   case TESS_PRIMITIVE_ISOLINES:
+      panlib_tess_isoline(batch, panlib_1d(tess_grid),
+                          PANLIB_BARRIER_JM_BARRIER, params,
+                          POLY_TESS_MODE_WITH_COUNTS);
+      break;
+   case TESS_PRIMITIVE_TRIANGLES:
+      panlib_tess_tri(batch, panlib_1d(tess_grid), PANLIB_BARRIER_JM_BARRIER,
+                      params, POLY_TESS_MODE_WITH_COUNTS);
+      break;
+   case TESS_PRIMITIVE_QUADS:
+      panlib_tess_quad(batch, panlib_1d(tess_grid), PANLIB_BARRIER_JM_BARRIER,
+                       params, POLY_TESS_MODE_WITH_COUNTS);
+      break;
+   default:
+      UNREACHABLE("invalid tessellation primitive mode");
+   }
+   batch->compute_count++;
+}
+#endif
+
 /*
  * Increase the vertex count on the batch using a saturating add, and hope the
  * compiler can use the machine instruction here...
@@ -3491,7 +4037,7 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
 
    struct panfrost_context *ctx = batch->ctx;
 
-   panfrost_update_active_prim(ctx, info->mode);
+   panfrost_update_active_prim(ctx, panfrost_rast_prim(ctx, info->mode));
 
    /* Take into account a negative bias */
    ctx->vertex_count =
@@ -3507,10 +4053,43 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
    unsigned vertex_count =
       panfrost_draw_get_vertex_count(batch, info, draw, idvs);
 
+   /* PATCH: the first vertex of libpoly's software index fetch, the value
+    * Valhall's hardware vertex ID carries (base_vertex_offset). */
+   ctx->poly.first_vertex = info->index_size ? draw->index_bias : draw->start;
+
+#if PAN_ARCH == 9
+   /* PATCH: a geometry shader turns the draw into two compute jobs plus the
+    * rasterization draw of its output (panfrost_prepare_gs). With tessellation
+    * (and no geometry shader) the draw becomes the software VS and TCS compute
+    * jobs, the tessellator, and the TES as the hardware VS over the index
+    * buffer the tessellator wrote (panfrost_prepare_tess). */
+   const bool gs = ctx->uncompiled[MESA_SHADER_GEOMETRY] != NULL;
+   const bool tess = !gs && ctx->uncompiled[MESA_SHADER_TESS_EVAL] != NULL;
+   struct pipe_draw_info gs_info;
+   struct pipe_draw_start_count_bias gs_draw;
+   uint64_t gs_indices = 0;
+   uint64_t tess_out_draws = 0;
+   if (gs && !panfrost_prepare_gs(batch, info, draw, &gs_info, &gs_draw,
+                                  &gs_indices))
+      return;
+   if (tess &&
+       !panfrost_prepare_tess(batch, info, draw, &gs_info, &gs_draw,
+                              &tess_out_draws))
+      return;
+#endif
+
    panfrost_statistics_record(ctx, info, draw);
 
    panfrost_update_state_3d(batch);
    panfrost_update_shader_state(batch, MESA_SHADER_VERTEX);
+#if PAN_ARCH == 9
+   if (gs)
+      panfrost_update_shader_state(batch, MESA_SHADER_GEOMETRY);
+   if (tess) {
+      panfrost_update_shader_state(batch, MESA_SHADER_TESS_CTRL);
+      panfrost_update_shader_state(batch, MESA_SHADER_TESS_EVAL);
+   }
+#endif
    panfrost_update_shader_state(batch, MESA_SHADER_FRAGMENT);
    panfrost_clean_state_3d(ctx);
 
@@ -3538,6 +4117,29 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
    if (batch->draw_count == 0)
       trace_panfrost_start_vertex_tiler(&batch->trace,
                                &(struct panfrost_trace_cs_info){ .batch = batch });
+#endif
+
+#if PAN_ARCH == 9
+   if (gs) {
+      panfrost_launch_gs_prerast(batch, info, draw);
+
+      /* The rasterization draw: RAST over the index buffer MAIN wrote. */
+      info = &gs_info;
+      draw = &gs_draw;
+      batch->indices = gs_indices;
+      vertex_count = gs_draw.count;
+      panfrost_increase_vertex_count(batch, vertex_count);
+   } else if (tess) {
+      panfrost_launch_tess(batch, info, draw);
+
+      /* The tessellated draw: an indexed indirect draw over the poly heap's
+       * index buffer, the TES as the hardware VS. Its count is only known on
+       * the GPU, so the job is parked and patched at execution time. */
+      JOBX(launch_tess_draw)(batch, &gs_info, drawid_offset, &gs_draw, 0,
+                             tess_out_draws);
+      batch->draw_count++;
+      return;
+   }
 #endif
 
    if (vertex_count > 0)
@@ -3595,7 +4197,7 @@ prepare_draw(struct pipe_context *pipe, enum mesa_prim prim)
          return NULL;
    }
 
-   enum mesa_prim reduced_prim = u_reduced_prim(prim);
+   enum mesa_prim reduced_prim = u_reduced_prim(panfrost_rast_prim(ctx, prim));
 
    if (unlikely(!panfrost_compatible_batch_state(batch, reduced_prim))) {
       batch = panfrost_get_fresh_render_batch(ctx, "State change");
@@ -4298,8 +4900,14 @@ panfrost_create_vertex_elements_state(struct pipe_context *pctx,
    for (unsigned i = 0; i < num_elements; ++i)
       so->strides[elements[i].vertex_buffer_index] = elements[i].src_stride;
 #if PAN_ARCH >= 9
-   for (unsigned i = 0; i < num_elements; ++i)
+   for (unsigned i = 0; i < num_elements; ++i) {
       panfrost_pack_attribute(dev, elements[i], &so->attributes[i]);
+
+      /* PATCH: see panfrost_vertex_state::attributes_sw */
+      struct pipe_vertex_element per_vertex = elements[i];
+      per_vertex.instance_divisor = 0;
+      panfrost_pack_attribute(dev, per_vertex, &so->attributes_sw[i]);
+   }
 #else
    /* Assign attribute buffers corresponding to the vertex buffers, keyed
     * for a particular divisor since that's how instancing works on Mali */

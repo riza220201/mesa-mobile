@@ -46,8 +46,8 @@
 
 #define DEFAULT_MAX_AFBC_PACKING_RATIO 90
 
-/* PATCH: the emulated GL geometry/tessellation stages (pan_gs.h). Off until their draw path
- * exists; see the shader-cap switch below. */
+/* PATCH: geometry shaders through libpoly (pan_shader.c). Off by default until
+ * the dEQP geometry_shading group passes; see the shader-cap switch below. */
 DEBUG_GET_ONCE_BOOL_OPTION(pan_gl_emulated_stages, "PAN_GL_EMULATED_STAGES", false)
 
 #if DETECT_OS_ANDROID
@@ -600,19 +600,29 @@ panfrost_init_shader_caps(struct panfrost_screen *screen)
       case MESA_SHADER_COMPUTE:
          break;
       case MESA_SHADER_GEOMETRY:
+         /* PATCH: Valhall has no geometry job (the v9 genxml has no Geometry
+          * job type). The stage runs through libpoly the way PanVK runs it on
+          * this silicon: the vertex shader and the geometry shader's MAIN
+          * program as compute jobs, the RAST program as the draw's hardware
+          * vertex shader (pan_shader.c, panfrost_launch_gs_prerast). Valhall
+          * JM only.
+          *
+          * 🔴 This cap is what makes st_extensions.c set OES_geometry_shader.
+          * Kept behind PAN_GL_EMULATED_STAGES until dEQP's geometry_shading
+          * group passes: a stage that cannot run must not be advertised. */
+         if (dev->arch != 9 || !debug_get_option_pan_gl_emulated_stages())
+            continue;
+         break;
       case MESA_SHADER_TESS_CTRL:
       case MESA_SHADER_TESS_EVAL:
-         /* PATCH: no hardware stage on Valhall either (the v9 genxml has no Geometry job type),
-          * so these are meant to run as compute jobs around the draw, the way libpoly does it for
-          * PanVK (panvk_vX_shader.c's MESA_SHADER_GEOMETRY case).
+         /* PATCH: tessellation runs through libpoly like the geometry shader
+          * above: the API VS (software) and the TCS as compute jobs, the
+          * tessellator kernels, and the TES as the draw's hardware vertex
+          * shader (panfrost_launch_tess). Valhall JM only, same gate.
           *
-          * 🔴 These caps are what make st_extensions.c set OES_geometry_shader /
-          * OES_tessellation_shader and therefore make ver_3_2 in version.c true. The draw path
-          * does NOT exist yet (v9 has no ATTRIBUTE_BUFFER; see RESUME session 30), so reporting
-          * them would advertise ES 3.2 on a driver that cannot shade a geometry primitive. Kept
-          * behind PAN_GL_EMULATED_STAGES, off by default, until the draw path lands: a stage
-          * that cannot run must not be advertised. */
-         if (!debug_get_option_pan_gl_emulated_stages())
+          * This is what makes st_extensions.c set ARB_tessellation_shader and
+          * (with OES_geometry_shader) ES 3.2. */
+         if (dev->arch != 9 || !debug_get_option_pan_gl_emulated_stages())
             continue;
          break;
       default:
@@ -624,6 +634,14 @@ panfrost_init_shader_caps(struct panfrost_screen *screen)
        * trouble with IDVS and conflict with our transform feedback lowering.
        */
       bool allow_side_effects = (i != MESA_SHADER_VERTEX);
+
+      /* PATCH: nor in a geometry shader yet: its RAST program re-runs the
+       * shader once per output vertex, so a store would repeat. ES 3.2 only
+       * requires 0 storage blocks and images there. The tessellation stages
+       * run once each (TCS once per patch invocation, TES once per domain
+       * point), so they keep side effects. */
+      if (i == MESA_SHADER_GEOMETRY)
+         allow_side_effects = false;
 
       caps->max_instructions =
       caps->max_alu_instructions =
@@ -956,22 +974,27 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
       modes &= ~BITFIELD_BIT(MESA_PRIM_QUADS);
    }
 
-   /* PATCH: adjacency and patches only reach the geometry/tessellation emulation, which assembles
-    * its inputs itself, so they are legal regardless of architecture. The limits are the ones
-    * libpoly's emulation can serve (pan_gs.h): everything the emulation assembles is a slice of
-    * max_verts output vertices per invocation. */
-   if (dev->arch >= 9) {
-      modes |= BITFIELD_BIT(MESA_PRIM_PATCHES) |
-               BITFIELD_BIT(MESA_PRIM_LINES_ADJACENCY) |
+   /* PATCH: adjacency primitives only exist in front of a geometry shader,
+    * which assembles its inputs itself (libpoly). GL_PATCHES likewise only
+    * exists with the tessellation stages, which libpoly assembles. Limits are
+    * what libpoly's emulation serves; one vertex stream. */
+   if (dev->arch == 9 && debug_get_option_pan_gl_emulated_stages()) {
+      modes |= BITFIELD_BIT(MESA_PRIM_LINES_ADJACENCY) |
                BITFIELD_BIT(MESA_PRIM_LINE_STRIP_ADJACENCY) |
                BITFIELD_BIT(MESA_PRIM_TRIANGLES_ADJACENCY) |
-               BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP_ADJACENCY);
+               BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) |
+               BITFIELD_BIT(MESA_PRIM_PATCHES);
 
       caps->max_geometry_output_vertices = 256;
       caps->max_geometry_total_output_components = 1024;
       caps->max_gs_invocations = 32;
       caps->max_vertex_streams = 1;
-      caps->max_shader_patch_varyings = 30;
+
+      /* Tessellation: the TCS writes its patch through libpoly to memory, so
+       * the patch varyings are bounded by MAX_VARYING (32) and the tessellator
+       * is D3D11's reference (level <= 64). */
+      caps->max_shader_patch_varyings = 32;
+      caps->glsl_tess_levels_as_inputs = true;
    }
 
    caps->supported_prim_modes =

@@ -68,6 +68,11 @@ struct panfrost_vertex_state {
 #if PAN_ARCH >= 9
    /* Packed attribute descriptors */
    struct mali_attribute_packed attributes[PIPE_MAX_ATTRIBS];
+
+   /* PATCH: the same, all vertex-rate, for libpoly's software vertex shader
+    * (in front of a geometry shader), which computes the element of an
+    * instance-rate attribute itself (panfrost_lower_sw_vs_input). */
+   struct mali_attribute_packed attributes_sw[PIPE_MAX_ATTRIBS];
 #else
    /* buffers corresponds to attribute buffer, element_buffers corresponds
     * to an index in buffers for each vertex element */
@@ -233,8 +238,9 @@ static inline uint64_t
 panfrost_get_position_shader(struct panfrost_batch *batch,
                              const struct pipe_draw_info *info)
 {
-   /* IDVS/points vertex shader */
-   uint64_t vs_ptr = batch->rsd[MESA_SHADER_VERTEX];
+   /* IDVS/points vertex shader (PATCH: a geometry shader's RAST program when
+    * one is bound) */
+   uint64_t vs_ptr = batch->rsd[panfrost_hw_vs_stage(batch->ctx)];
 
    /* IDVS/triangle vertex shader */
    if (vs_ptr && info->mode != MESA_PRIM_POINTS)
@@ -247,7 +253,8 @@ panfrost_get_position_shader(struct panfrost_batch *batch,
 static inline uint64_t
 panfrost_get_varying_shader(struct panfrost_batch *batch)
 {
-   return batch->rsd[MESA_SHADER_VERTEX] + (2 * pan_size(SHADER_PROGRAM));
+   return batch->rsd[panfrost_hw_vs_stage(batch->ctx)] +
+          (2 * pan_size(SHADER_PROGRAM));
 }
 #endif
 

@@ -24,7 +24,6 @@ DEBUG_GET_ONCE_BOOL_OPTION(pan_gl_pipeline, "PAN_GL_V9_PIPELINE", true)
 
 #ifdef HAVE_PAN_KMOD_KBASE
 #include <fcntl.h>
-#include <stdlib.h>
 #include "kmod/pan_kmod.h"
 
 
@@ -185,6 +184,8 @@ err_free_kmod_dev:
    if (dev->tiler_heap2)
       panfrost_bo_unreference(dev->tiler_heap2);
    panfrost_bo_unreference(dev->sample_positions);
+   panfrost_bo_unreference(dev->poly_heap_state);
+   panfrost_bo_unreference(dev->poly_heap);
 
    if (dev->kmod.vm)
       pan_kmod_vm_destroy(dev->kmod.vm);
@@ -192,6 +193,49 @@ err_free_kmod_dev:
    pan_kmod_dev_destroy(dev->kmod.dev);
    dev->kmod.dev = NULL;
    return -1;
+}
+
+/* PATCH: the device poly heap. `struct poly_heap {base, bottom, size}` lives
+ * in a host-visible BO (the shaders read and atomically bump `bottom`); the
+ * heap the tessellator allocates domain points and index buffers in is
+ * CPU-invisible and grows on fault, so its physical pages follow real use
+ * (PanVK's poly heap). One heap serves all contexts, like the tiler heap. */
+#define PAN_GL_POLY_HEAP_SIZE (16 * 1024 * 1024)
+
+bool
+panfrost_device_init_poly_heap(struct panfrost_device *dev)
+{
+   if (dev->poly_heap)
+      return true;
+
+   struct panfrost_bo *heap = panfrost_bo_create(
+      dev, PAN_GL_POLY_HEAP_SIZE, PAN_BO_INVISIBLE | PAN_BO_GROWABLE,
+      "Poly heap");
+   if (!heap)
+      return false;
+
+   /* The state block is CPU-written once and GPU-read afterwards: visible. */
+   struct panfrost_bo *state =
+      panfrost_bo_create(dev, 4096, 0, "Poly heap state");
+   if (state && !state->ptr.cpu && panfrost_bo_mmap(state)) {
+      panfrost_bo_unreference(state);
+      state = NULL;
+   }
+   if (!state) {
+      panfrost_bo_unreference(heap);
+      return false;
+   }
+
+   /* struct poly_heap { uint64 base; uint32 bottom; uint32 size; }: base in
+    * the first word, bottom (bumped atomically on the GPU) and size in the
+    * halves of the second. */
+   uint64_t *words = (uint64_t *)state->ptr.cpu;
+   words[0] = heap->ptr.gpu;
+   words[1] = ((uint64_t)PAN_GL_POLY_HEAP_SIZE) << 32;
+
+   dev->poly_heap = heap;
+   dev->poly_heap_state = state;
+   return true;
 }
 
 void
@@ -203,9 +247,11 @@ panfrost_close_device(struct panfrost_device *dev)
    if (dev->model) {
       pthread_mutex_destroy(&dev->submit_lock);
       panfrost_bo_unreference(dev->tiler_heap);
-   if (dev->tiler_heap2)
-      panfrost_bo_unreference(dev->tiler_heap2);
+      if (dev->tiler_heap2)
+         panfrost_bo_unreference(dev->tiler_heap2);
       panfrost_bo_unreference(dev->sample_positions);
+      panfrost_bo_unreference(dev->poly_heap_state);
+      panfrost_bo_unreference(dev->poly_heap);
       panfrost_bo_cache_evict_all(dev);
       pthread_mutex_destroy(&dev->bo_cache.lock);
       util_sparse_array_finish(&dev->bo_map);
@@ -338,6 +384,8 @@ err_free_kmod_dev:
    if (dev->tiler_heap2)
       panfrost_bo_unreference(dev->tiler_heap2);
    panfrost_bo_unreference(dev->sample_positions);
+   panfrost_bo_unreference(dev->poly_heap_state);
+   panfrost_bo_unreference(dev->poly_heap);
 
    if (dev->kmod.vm)
       pan_kmod_vm_destroy(dev->kmod.vm);

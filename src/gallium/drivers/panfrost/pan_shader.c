@@ -18,7 +18,7 @@
 #include "pan_compiler.h"
 #include "pan_nir.h"
 #include "pan_trace.h"
-#include "poly/nir/poly_nir.h"  /* PATCH: emulated geometry/tessellation stages */
+#include "poly/nir/poly_nir.h"  /* PATCH: libpoly geometry shaders */
 #include "compiler/bifrost/bifrost_compile.h"
 #include "panfrost/compiler/midgard/midgard_quirks.h"
 #include "shader_enums.h"
@@ -93,84 +93,323 @@ lower_sample_mask_writes(nir_builder *b, nir_intrinsic_instr *intrin,
    return true;
 }
 
-/* PATCH (pan_gs.h): the fragment shader's gl_Layer / gl_ViewportIndex come from the two slots the
- * emulation writes them in. */
+/*
+ * PATCH: geometry shaders through libpoly, the design PanVK runs on this v9
+ * silicon (panvk_vX_cmd_draw.c's launch_gs_v9, itself Honeykrisp's
+ * hk_launch_gs_prerast). Valhall has no geometry job and no attribute buffers
+ * to hand records to the tiler, and this design needs neither:
+ *
+ *  - the vertex shader runs as a compute job (its sw_for_gs variant) and
+ *    stores its outputs to an ordinary buffer;
+ *  - the geometry shader's MAIN program runs once per input primitive and
+ *    instance as a compute job and writes the index buffer of the draw;
+ *  - the draw itself is an ordinary MALLOC_VERTEX job whose hardware vertex
+ *    shader is the RAST program: the geometry shader re-run for the one output
+ *    vertex it shades, reading the vertex records back with global loads.
+ */
+
+/* libpoly intrinsics with a fixed meaning on Mali. The parameter buffers and
+ * the first vertex are sysvals (pan_nir_lower_sysvals.c). */
 static bool
-panfrost_move_emulated_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+panfrost_lower_poly_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
+                              UNUSED void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_load_input &&
-       intr->intrinsic != nir_intrinsic_load_interpolated_input)
-      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *val;
 
-   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
-   if (sem.location == VARYING_SLOT_VIEWPORT)
-      sem.location = PAN_GS_VIEWPORT_SLOT;
-   else if (sem.location == VARYING_SLOT_LAYER)
-      sem.location = PAN_GS_LAYER_SLOT;
-   else
-      return false;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ro_to_rw_poly:
+      /* Mali has no read-only aliases of buffers. */
+      val = intr->src[0].ssa;
+      break;
 
-   nir_intrinsic_set_io_semantics(intr, sem);
-   b->shader->info.inputs_read |= BITFIELD64_BIT(sem.location);
+   case nir_intrinsic_load_ro_sink_address_poly:
+      val = nir_imm_int64(b, PAN_SHADER_OOB_ADDRESS);
+      break;
+
+   case nir_intrinsic_load_stat_query_address_poly:
+      /* No pipeline-statistics queries yet: a sink after the parameters. */
+      val = nir_iadd_imm(b, nir_load_geometry_param_buffer_poly(b),
+                         sizeof(struct poly_geometry_params) +
+                            PAN_POLY_GP_STATS + 8 * nir_intrinsic_base(intr));
+      break;
+
+   case nir_intrinsic_load_provoking_last: {
+      /* A 1-bit value cannot be a sysval: read it from memory. */
+      nir_def *addr = nir_iadd_imm(b, nir_load_geometry_param_buffer_poly(b),
+                                   sizeof(struct poly_geometry_params) +
+                                      PAN_POLY_GP_PROVOKING_LAST);
+      nir_def *last = nir_ine_imm(
+         b, nir_load_global_constant(b, 1, 32, addr, .align_mul = 4), 0);
+      val = intr->def.bit_size == 1 ? last
+                                    : nir_b2bN(b, last, intr->def.bit_size);
+      break;
+   }
+
+   case nir_intrinsic_load_rasterization_stream:
+      /* GL ES has one vertex stream. */
+      val = nir_imm_intN_t(b, 0, intr->def.bit_size);
+      break;
+
+   default:
+      return false;
+   }
+
+   nir_def_replace(&intr->def, val);
    return true;
 }
 
-/* The input index a load of this slot already uses, or a new one: two indices for one slot would
- * leave one of them without a descriptor. */
-static unsigned
-panfrost_input_base(nir_shader *nir, gl_varying_slot slot)
+/* libpoly writes every RAST output with base 0, but the varying layout is
+ * indexed by the store's base (pan_varying_collect_formats), so give each
+ * written slot its own, in location order. Same fix as PanVK's
+ * panvk_v9_fix_rast_output_bases. */
+static bool
+panfrost_fix_rast_output_base(nir_builder *b, nir_intrinsic_instr *intr,
+                              UNUSED void *data)
 {
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if ((intr->intrinsic == nir_intrinsic_load_input ||
-                 intr->intrinsic == nir_intrinsic_load_interpolated_input) &&
-                nir_intrinsic_io_semantics(intr).location == slot)
-               return nir_intrinsic_base(intr);
-         }
-      }
-   }
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
 
-   return nir->num_inputs++;
+   const unsigned loc = nir_intrinsic_io_semantics(intr).location;
+   const uint64_t written = b->shader->info.outputs_written;
+   assert(loc < 64 && (written & BITFIELD64_BIT(loc)));
+   nir_intrinsic_set_base(intr,
+                          util_bitcount64(written & BITFIELD64_MASK(loc)));
+   return true;
 }
 
-/* gl_ViewportIndex from the emulation: the tiler has one scissor for every viewport, so the
- * fragment shader discards outside the rectangle of the viewport its primitive picked. The index
- * arrives as a flat varying, the rectangles ({min x, min y, max x, max y} in pixels, max exclusive)
- * from a table the draw path points the GS_PARAMS sysval at. */
+/* RAST stores every slot libpoly knows about; drop the ones the geometry
+ * shader never wrote (PanVK's panvk_v9_drop_unwritten_output). */
 static bool
-panfrost_lower_viewport_clip_fs(nir_shader *nir)
+panfrost_drop_unwritten_output(nir_builder *b, nir_intrinsic_instr *intr,
+                               void *data)
 {
-   const unsigned base = panfrost_input_base(nir, PAN_GS_VIEWPORT_SLOT);
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   const uint64_t *written = data;
 
-   nir_def *idx = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0), .base = base,
-                                 .dest_type = nir_type_int32,
-                                 .io_semantics.location = PAN_GS_VIEWPORT_SLOT,
-                                 .io_semantics.num_slots = 1);
-   nir->info.inputs_read |= BITFIELD64_BIT(PAN_GS_VIEWPORT_SLOT);
-   idx = nir_umin(&b, idx, nir_imm_int(&b, PAN_GS_MAX_VIEWPORTS - 1));
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
 
-   nir_def *rect = nir_iadd(&b, nir_load_geometry_param_buffer_poly(&b),
-                            nir_u2u64(&b, nir_imul_imm(&b, idx, 16)));
-   nir_def *r[4];
-   for (unsigned i = 0; i < 4; i++)
-      r[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, rect, i * 4), .align_mul = 4);
+   const unsigned loc = nir_intrinsic_io_semantics(intr).location;
+   if (loc < 64 && (*written & BITFIELD64_BIT(loc)))
+      return false;
 
-   nir_def *pos = nir_load_frag_coord(&b);
-   nir_def *x = nir_channel(&b, pos, 0), *y = nir_channel(&b, pos, 1);
-   nir_def *out = nir_ior(&b, nir_ior(&b, nir_flt(&b, x, r[0]), nir_flt(&b, y, r[1])),
-                          nir_ior(&b, nir_fge(&b, x, r[2]), nir_fge(&b, y, r[3])));
-   nir_discard_if(&b, out);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
 
-   /* Or forward pixel kill lets a later primitive remove this one's pixels before the discard. */
-   nir->info.fs.uses_discard = true;
+/* The geometry shader's and tessellation control shader's mediump float
+ * outputs. The linker made them agree with the next stage's inputs
+ * (nir_opt_varyings), and pan_nir_lower_mediump_io narrowed those to 16 bits
+ * (flat ones read raw, with no conversion). */
+static bool
+panfrost_gather_mediump_outputs(nir_builder *b, nir_intrinsic_instr *intr,
+                                void *data)
+{
+   uint64_t *mask = data;
 
-   return nir_progress(true, impl, nir_metadata_none);
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.medium_precision &&
+       nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) ==
+          nir_type_float)
+      *mask |= BITFIELD64_RANGE(sem.location, sem.num_slots);
+
+   return false;
+}
+
+/* libpoly re-emits RAST's outputs with only their location, so put the flag
+ * back on the ones the geometry shader declared mediump. */
+static bool
+panfrost_mark_mediump_output(nir_builder *b, nir_intrinsic_instr *intr,
+                             void *data)
+{
+   const uint64_t *mask = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location >= 64 || !(*mask & BITFIELD64_BIT(sem.location)) ||
+       nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) !=
+          nir_type_float)
+      return false;
+
+   sem.medium_precision = 1;
+   nir_intrinsic_set_io_semantics(intr, sem);
+   return true;
+}
+
+/* libpoly narrows a TCS output barrier to subgroup scope; a patch larger than
+ * one warp needs the workgroup barrier it was (PanVK's
+ * panvk_v9_widen_tcs_barrier). */
+static bool
+panfrost_widen_tcs_barrier(nir_builder *b, nir_intrinsic_instr *intr,
+                           UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_barrier)
+      return false;
+
+   bool progress = false;
+   if (nir_intrinsic_execution_scope(intr) == SCOPE_SUBGROUP) {
+      nir_intrinsic_set_execution_scope(intr, SCOPE_WORKGROUP);
+      progress = true;
+   }
+   if (nir_intrinsic_memory_scope(intr) == SCOPE_SUBGROUP) {
+      nir_intrinsic_set_memory_scope(intr, SCOPE_WORKGROUP);
+      progress = true;
+   }
+   return progress;
+}
+
+/* A load_vertex_id_zero_base already in the vertex shader keeps its draw
+ * semantics: the index the software fetch reads, without the first vertex. */
+static bool
+panfrost_lower_sw_vs_input_vertex_id(nir_builder *b, nir_intrinsic_instr *intr,
+                                     UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_vertex_id_zero_base)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *linear = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+   nir_def *id = poly_nir_load_vertex_id(b, linear);
+   nir_def_replace(&intr->def, nir_isub(b, id, nir_load_first_vertex(b)));
+   return true;
+}
+
+/* The ones poly_nir_lower_vs_before_gs adds index the linear output array:
+ * the compute grid's X. */
+static bool
+panfrost_lower_sw_vs_linear_vertex_id(nir_builder *b, nir_intrinsic_instr *intr,
+                                      UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_vertex_id_zero_base)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def,
+                   nir_channel(b, nir_load_global_invocation_id(b, 32), 0));
+   return true;
+}
+
+/* The tessellation evaluation shader in front of a geometry shader, as
+ * libpoly's software vertex shader: the TES computes its outputs once per
+ * tessellator index and stores them to the records buffer the geometry shader
+ * reads (poly_nir_lower_tes(false) + poly_nir_lower_vs_before_gs, as PanVK and
+ * Honeykrisp). Runs after the resource indices and after the TES's inputs were
+ * lowered by poly_nir_lower_tes (they come from the patch buffer). */
+static void
+panfrost_lower_sw_tes(nir_shader *s, uint64_t outputs)
+{
+   NIR_PASS(_, s, poly_nir_lower_tes, false);
+
+   s->info.outputs_written = outputs;
+   NIR_PASS(_, s, poly_nir_lower_vs_before_gs);
+
+   s->info.stage = MESA_SHADER_COMPUTE;
+   memset(&s->info.cs, 0, sizeof(s->info.cs));
+   s->info.workgroup_size[0] = 1;
+   s->info.workgroup_size[1] = 1;
+   s->info.workgroup_size[2] = 1;
+   s->info.workgroup_size_variable = false;
+   s->xfb_info = NULL;
+
+   NIR_PASS(_, s, poly_nir_lower_sysvals);
+   nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
+}
+
+/* The vertex shader in front of a geometry shader, as libpoly's software
+ * vertex shader: one invocation per (index, instance) of the draw, attributes
+ * fetched by explicit index (LD_ATTRIB with the vertex the index buffer names),
+ * outputs stored to the vertex-output buffer at the layout of `outputs`. Must
+ * run after panfrost_nir_lower_res_indices, which turns the attribute bases
+ * into attribute-table handles while this is still a vertex shader; the
+ * compute job runs with the vertex stage's resources. Same pass order as
+ * PanVK's v9 SW variant. */
+/* The software vertex shader's attribute fetch. LD_ATTR in a compute job does
+ * not index instance-rate data by the instance it is given (measured: every
+ * instance read element 0, glgs "divisor"), so for these draws every
+ * descriptor is vertex-rate (panfrost_vertex_state::attributes_sw) and the
+ * element is computed here: instance / divisor for an instance-rate
+ * attribute, else the vertex. The divisors follow the vertex parameters
+ * (panfrost_prepare_gs). Otherwise pan_nir_lower_vs_inputs. */
+static bool
+panfrost_lower_sw_vs_input(nir_builder *b, nir_intrinsic_instr *intr,
+                           UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *vtx_id = nir_load_raw_vertex_id(b);
+   nir_def *ins_id = nir_load_instance_id(b);
+   nir_def *offset = intr->src[0].ssa;
+
+   const unsigned component = nir_intrinsic_component(intr);
+   const nir_io_semantics io = nir_intrinsic_io_semantics(intr);
+
+   nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
+   if (dest_type == nir_type_uint32 || dest_type == nir_type_int32)
+      dest_type = 32;
+
+   /* The base is an attribute-table handle by now (res_indices). */
+   const unsigned base = nir_intrinsic_base(intr);
+   nir_def *handle = nir_iadd_imm(b, offset, base);
+   nir_def *element = nir_iadd_imm(b, offset, pan_res_handle_get_index(base));
+
+   nir_def *div_addr =
+      nir_iadd(b,
+               nir_iadd_imm(b, nir_load_vertex_param_buffer_poly(b),
+                            sizeof(struct poly_vertex_params)),
+               nir_u2u64(b, nir_imul_imm(b, element, 4)));
+   nir_def *div = nir_load_global_constant(b, 1, 32, div_addr, .align_mul = 4);
+   nir_def *index =
+      nir_bcsel(b, nir_ieq_imm(b, div, 0), vtx_id,
+                nir_udiv(b, ins_id, nir_umax(b, div, nir_imm_int(b, 1))));
+
+   const unsigned num_components = intr->num_components + component;
+   nir_def *res = nir_load_attr_pan(b, num_components, intr->def.bit_size,
+                                    index, ins_id, handle,
+                                    .dest_type = dest_type, .io_semantics = io);
+   res = nir_shift_channels(b, res, -(int)component, intr->num_components);
+
+   nir_def_replace(&intr->def, res);
+   return true;
+}
+
+static void
+panfrost_lower_sw_vs(nir_shader *s, uint64_t outputs)
+{
+   NIR_PASS(_, s, nir_shader_intrinsics_pass, panfrost_lower_sw_vs_input,
+            nir_metadata_control_flow, NULL);
+   NIR_PASS(_, s, nir_lower_idiv,
+            &(const nir_lower_idiv_options){.allow_fp16 = false});
+   NIR_PASS(_, s, nir_opt_cse);
+   NIR_PASS(_, s, nir_shader_intrinsics_pass,
+            panfrost_lower_sw_vs_input_vertex_id, nir_metadata_control_flow,
+            NULL);
+
+   /* The geometry shader reads with the mask the draw puts in the vertex
+    * parameters, which is this same one (panfrost_launch_gs_prerast). */
+   s->info.outputs_written = outputs;
+   NIR_PASS(_, s, poly_nir_lower_vs_before_gs);
+   NIR_PASS(_, s, nir_shader_intrinsics_pass,
+            panfrost_lower_sw_vs_linear_vertex_id, nir_metadata_control_flow,
+            NULL);
+
+   s->info.stage = MESA_SHADER_COMPUTE;
+   memset(&s->info.cs, 0, sizeof(s->info.cs));
+   s->info.workgroup_size[0] = 1;
+   s->info.workgroup_size[1] = 1;
+   s->info.workgroup_size[2] = 1;
+   s->info.workgroup_size_variable = false;
+   s->xfb_info = NULL;
+
+   NIR_PASS(_, s, poly_nir_lower_sw_vs);
+   NIR_PASS(_, s, poly_nir_lower_sysvals);
+   nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
 }
 
 static void
@@ -185,35 +424,6 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
    struct panfrost_device *dev = pan_device(&screen->base);
 
    nir_shader *s = nir_shader_clone(NULL, ir);
-
-   /* PATCH (pan_gs.h): the emulated geometry and tessellation stages. Each is lowered to the
-    * compute shader that actually runs, before the generic compile path sees it. */
-   if (s->info.stage == MESA_SHADER_TESS_CTRL) {
-      /* One workgroup per patch, one invocation per output vertex. */
-      const unsigned local_size = MAX2(s->info.tess.tcs_vertices_out, 1);
-      NIR_PASS(_, s, pan_nir_lower_tcs_inputs);
-      NIR_PASS(_, s, poly_nir_lower_tcs, false);
-      s->info.stage = MESA_SHADER_COMPUTE;
-      memset(&s->info.cs, 0, sizeof(s->info.cs));
-      s->info.workgroup_size[0] = local_size;
-      s->info.workgroup_size[1] = 1;
-      s->info.workgroup_size[2] = 1;
-      s->info.workgroup_size_variable = false;
-      s->info.outputs_written = 0;
-      s->info.inputs_read = 0;
-   }
-
-   if (s->info.stage == MESA_SHADER_TESS_EVAL) {
-      /* Once per tessellator index, as a point-in, point-out geometry shader. */
-      NIR_PASS(_, s, poly_nir_lower_tes, false);
-      pan_nir_tes_to_gs(s);
-   }
-
-   if (s->info.stage == MESA_SHADER_GEOMETRY) {
-      struct pan_gs_info gs;
-      pan_gs_gather_info(s, &gs);
-      NIR_PASS(_, s, pan_nir_lower_gs, &gs, key->gs.noperspective_varyings);
-   }
 
    /* While graphics shaders are preprocessed at CSO create time, compute
     * kernels are not preprocessed until they're cloned since the driver does
@@ -264,17 +474,6 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
                   false, true);
       }
 
-      /* PATCH (pan_gs.h): behind the emulation gl_Layer and gl_ViewportIndex ride in two slots
-       * the emulation writes, and gl_ViewportIndex needs a per-viewport discard because the
-       * tiler has one scissor for all of them. */
-      if (key->fs.emulated_producer) {
-         NIR_PASS(_, s, nir_shader_intrinsics_pass, panfrost_move_emulated_inputs,
-                  nir_metadata_control_flow, NULL);
-      }
-
-      if (key->fs.viewport_clip)
-         NIR_PASS(_, s, panfrost_lower_viewport_clip_fs);
-
       if (key->fs.line_smooth) {
          NIR_PASS(_, s, nir_lower_poly_line_smooth, true, 16);
          NIR_PASS(_, s, nir_shader_intrinsics_pass,
@@ -297,6 +496,19 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
 
    /* Lower resource indices */
    NIR_PASS(_, s, panfrost_nir_lower_res_indices, dev->arch);
+
+   /* PATCH: libpoly geometry shaders. The vertex shader in front of one runs
+    * as compute (after the resource indices: its attribute bases are vertex
+    * attribute-table handles by now). Its output layout is the one the
+    * uncompiled shader was created with, which the draw also uses. */
+   if (s->info.stage == MESA_SHADER_VERTEX && key->vs.sw_for_gs)
+      panfrost_lower_sw_vs(s, ir->info.outputs_written);
+
+   if (s->info.stage == MESA_SHADER_TESS_EVAL && key->vs.sw_for_gs)
+      panfrost_lower_sw_tes(s, ir->info.outputs_written);
+
+   NIR_PASS(_, s, nir_shader_intrinsics_pass, panfrost_lower_poly_intrinsic,
+            nir_metadata_control_flow, NULL);
 
    pan_postprocess_nir(s, &inputs, &out->info);
 
@@ -428,26 +640,22 @@ panfrost_build_vs_key(struct panfrost_context *ctx,
 
    assert(fs != NULL && "too early");
 
-   /* PATCH (pan_gs.h): with a geometry or tessellation stage the vertex shader feeds the
-    * emulation, which does the viewport transform and noperspective itself. */
-   if (ctx->uncompiled[MESA_SHADER_GEOMETRY] ||
-       ctx->uncompiled[MESA_SHADER_TESS_CTRL] ||
-       uncompiled->nir->info.next_stage == MESA_SHADER_GEOMETRY ||
-       uncompiled->nir->info.next_stage == MESA_SHADER_TESS_CTRL) {
-      key->keep_clip_space = true;
+   /* PATCH: in front of a geometry or tessellation stage the vertex shader is
+    * libpoly's software vertex shader (panfrost_lower_sw_vs). A geometry
+    * shader's own CSO is its RAST program, a hardware vertex shader keyed like
+    * any other. One linked in front of a geometry shader is never anything
+    * else, even while u_blitter has the geometry shader unbound around a blit:
+    * its outputs may not even be a hardware position (panfrost_default_shader_key). */
+   if (!uncompiled->gs.is_rast &&
+       (ctx->uncompiled[MESA_SHADER_GEOMETRY] ||
+        ctx->uncompiled[MESA_SHADER_TESS_CTRL] ||
+        uncompiled->nir->info.next_stage == MESA_SHADER_GEOMETRY ||
+        uncompiled->nir->info.next_stage == MESA_SHADER_TESS_CTRL)) {
+      key->sw_for_gs = true;
       return;
    }
 
    key->noperspective_varyings = fs->noperspective_varyings;
-}
-
-static void
-panfrost_build_gs_key(struct panfrost_context *ctx, struct panfrost_gs_key *key)
-{
-   struct panfrost_uncompiled_shader *fs = ctx->uncompiled[MESA_SHADER_FRAGMENT];
-
-   if (fs)
-      key->noperspective_varyings = fs->noperspective_varyings;
 }
 
 static void
@@ -475,23 +683,11 @@ panfrost_build_fs_key(struct panfrost_context *ctx,
    if (rast) {
       key->clip_plane_enable = rast->clip_plane_enable;
 
-      /* PATCH (pan_gs.h): the last emulated stage decides cull distances and the viewport
-       * discard, and its varyings replace the VS layout. */
-      struct panfrost_uncompiled_shader *gs = ctx->uncompiled[MESA_SHADER_GEOMETRY];
-      if (!gs)
-         gs = ctx->uncompiled[MESA_SHADER_TESS_EVAL];
-      if (gs) {
-         key->emulated_producer = true;
-         key->viewport_clip = gs->gs.writes_viewport;
-      }
-
       if (u_reduced_prim(ctx->active_prim) == MESA_PRIM_LINES)
          key->line_smooth = rast->line_smooth;
    }
 
-   /* Behind the emulation the varyings come from its own layout, which the fragment shader reads
-    * through attribute descriptors. */
-   if (!key->clip_plane_enable && !key->emulated_producer)
+   if (!key->clip_plane_enable)
       key->vs_varying_layout = uncompiled->vs_varying_layout;
 
    if (dev->arch <= 5) {
@@ -518,14 +714,14 @@ panfrost_build_key(struct panfrost_context *ctx,
 
    switch (nir->info.stage) {
    case MESA_SHADER_VERTEX:
+   case MESA_SHADER_TESS_EVAL:
+      /* PATCH: a TES that feeds the draw's hardware vertex shader is keyed
+       * like a VS (the software one in front of a geometry shader by
+       * panfrost_build_vs_key). */
       panfrost_build_vs_key(ctx, &key->vs, uncompiled);
       break;
    case MESA_SHADER_FRAGMENT:
       panfrost_build_fs_key(ctx, &key->fs, uncompiled);
-      break;
-   case MESA_SHADER_GEOMETRY:
-   case MESA_SHADER_TESS_EVAL:
-      panfrost_build_gs_key(ctx, &key->gs);
       break;
    default:
       break;
@@ -578,7 +774,9 @@ panfrost_update_shader_variant(struct panfrost_context *ctx,
 
    /* We need linking information, defer this */
    if ((type == MESA_SHADER_FRAGMENT && !ctx->uncompiled[MESA_SHADER_VERTEX]) ||
-       (type == MESA_SHADER_VERTEX && !ctx->uncompiled[MESA_SHADER_FRAGMENT]))
+       ((type == MESA_SHADER_VERTEX || type == MESA_SHADER_GEOMETRY ||
+         type == MESA_SHADER_TESS_EVAL) &&
+        !ctx->uncompiled[MESA_SHADER_FRAGMENT]))
       return;
 
    /* Also defer, happens with GALLIUM_HUD */
@@ -630,50 +828,75 @@ panfrost_bind_fs_state(struct pipe_context *pctx, void *hwcso)
    panfrost_update_shader_variant(ctx, MESA_SHADER_VERTEX);
    panfrost_update_shader_variant(ctx, MESA_SHADER_GEOMETRY);
    panfrost_update_shader_variant(ctx, MESA_SHADER_TESS_EVAL);
+   panfrost_update_shader_variant(ctx, MESA_SHADER_TESS_CTRL);
 }
 
-/* PATCH (pan_gs.h): a stage the vertex shader feeds, or the last one before the fragment shader:
- * both of those re-key, so drop the variants that depended on them. */
-static void
-panfrost_bind_emulated_stage(struct pipe_context *pctx, void *hwcso,
-                             mesa_shader_stage stage)
-{
-   panfrost_bind_shader_state(pctx, hwcso, stage);
-
-   struct panfrost_context *ctx = pan_context(pctx);
-   ctx->prog[MESA_SHADER_VERTEX] = NULL;
-   ctx->dirty_shader[MESA_SHADER_VERTEX] |= PAN_DIRTY_STAGE_SHADER;
-   panfrost_update_shader_variant(ctx, MESA_SHADER_VERTEX);
-   ctx->prog[MESA_SHADER_FRAGMENT] = NULL;
-   ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
-   panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
-}
-
+/* PATCH: a tessellation control/evaluation shader decides which variant of the
+ * vertex shader runs (libpoly's software one in front of it) and, for a TES,
+ * whose program is the draw's hardware vertex shader. */
 static void
 panfrost_bind_tcs_state(struct pipe_context *pctx, void *hwcso)
 {
-   panfrost_bind_emulated_stage(pctx, hwcso, MESA_SHADER_TESS_CTRL);
+   struct panfrost_context *ctx = pan_context(pctx);
+   const bool had = ctx->uncompiled[MESA_SHADER_TESS_CTRL] != NULL;
+
+   panfrost_bind_shader_state(pctx, hwcso, MESA_SHADER_TESS_CTRL);
+   ctx->dirty_shader[MESA_SHADER_TESS_CTRL] = (enum pan_dirty_shader)~0;
+
+   if (had != (hwcso != NULL)) {
+      ctx->dirty |= PAN_DIRTY_VERTEX;
+      ctx->dirty_shader[MESA_SHADER_VERTEX] |= PAN_DIRTY_STAGE_SHADER;
+      panfrost_update_shader_variant(ctx, MESA_SHADER_VERTEX);
+   }
+
+   panfrost_update_shader_variant(ctx, MESA_SHADER_TESS_CTRL);
+   ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
 }
 
 static void
 panfrost_bind_tes_state(struct pipe_context *pctx, void *hwcso)
 {
-   panfrost_bind_emulated_stage(pctx, hwcso, MESA_SHADER_TESS_EVAL);
+   struct panfrost_context *ctx = pan_context(pctx);
+   const bool had = ctx->uncompiled[MESA_SHADER_TESS_EVAL] != NULL;
+
+   panfrost_bind_shader_state(pctx, hwcso, MESA_SHADER_TESS_EVAL);
+   ctx->dirty_shader[MESA_SHADER_TESS_EVAL] = (enum pan_dirty_shader)~0;
+
+   if (had != (hwcso != NULL)) {
+      ctx->dirty |= PAN_DIRTY_VERTEX;
+      ctx->dirty_shader[MESA_SHADER_VERTEX] |= PAN_DIRTY_STAGE_SHADER;
+      panfrost_update_shader_variant(ctx, MESA_SHADER_VERTEX);
+   }
+
+   /* The draw's hardware vertex shader is now the TES: its varying layout is
+    * what the fragment shader's descriptors follow. */
+   ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
+   panfrost_update_shader_variant(ctx, MESA_SHADER_TESS_EVAL);
 }
 
+/* PATCH: a geometry shader decides which variant of the vertex shader runs
+ * (libpoly's software one in front of it) and whose varying layout the
+ * fragment shader's descriptors follow (its RAST program's). */
 static void
 panfrost_bind_gs_state(struct pipe_context *pctx, void *hwcso)
 {
+   struct panfrost_context *ctx = pan_context(pctx);
+   const bool had_gs = ctx->uncompiled[MESA_SHADER_GEOMETRY] != NULL;
+
    panfrost_bind_shader_state(pctx, hwcso, MESA_SHADER_GEOMETRY);
 
-   /* The vertex shader keeps clip space for it and the fragment shader reads its layout. */
-   struct panfrost_context *ctx = pan_context(pctx);
-   ctx->prog[MESA_SHADER_VERTEX] = NULL;
-   ctx->dirty_shader[MESA_SHADER_VERTEX] |= PAN_DIRTY_STAGE_SHADER;
-   panfrost_update_shader_variant(ctx, MESA_SHADER_VERTEX);
-   ctx->prog[MESA_SHADER_FRAGMENT] = NULL;
+   /* Draws without a geometry shader cleared this stage's dirty bits without
+    * emitting its state, so emit all of it with the next draw. */
+   ctx->dirty_shader[MESA_SHADER_GEOMETRY] = (enum pan_dirty_shader)~0;
+
+   if (had_gs != (hwcso != NULL)) {
+      /* The attribute table differs (panfrost_vertex_state::attributes_sw). */
+      ctx->dirty |= PAN_DIRTY_VERTEX;
+      ctx->dirty_shader[MESA_SHADER_VERTEX] |= PAN_DIRTY_STAGE_SHADER;
+      panfrost_update_shader_variant(ctx, MESA_SHADER_VERTEX);
+   }
+
    ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
-   panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
 }
 
 static unsigned
@@ -701,7 +924,163 @@ panfrost_default_shader_key(struct panfrost_uncompiled_shader *so)
       key.fs.vs_varying_layout = so->vs_varying_layout;
    }
 
+   /* PATCH: a vertex shader linked in front of a geometry/tessellation stage
+    * only ever runs as libpoly's software vertex shader. Precompile that one:
+    * its outputs are records in memory, and the linker treats them as such (it
+    * may fold constant gl_Position components into the next stage and pack the
+    * rest anywhere), which a hardware position store cannot take. */
+   if ((so->nir->info.stage == MESA_SHADER_VERTEX ||
+        so->nir->info.stage == MESA_SHADER_TESS_EVAL) &&
+       !so->gs.is_rast &&
+       (so->nir->info.next_stage == MESA_SHADER_GEOMETRY ||
+        (so->nir->info.stage == MESA_SHADER_VERTEX &&
+         so->nir->info.next_stage == MESA_SHADER_TESS_CTRL)))
+      key.vs.sw_for_gs = true;
+
    return key;
+}
+
+/* PATCH: lower a tessellation control/evaluation shader CSO with libpoly (the
+ * PanVK v9 design, see panfrost_launch_tess).
+ *
+ * A TCS becomes the compute program the draw launches once per patch (one
+ * invocation per output vertex), so this returns a new compute NIR the caller
+ * compiles in place. A TES is left alone here: panfrost_shader_compile lowers
+ * it to the draw's hardware vertex shader (poly_nir_lower_tes(true)), which is
+ * only possible once the resource indices are lowered. */
+static nir_shader *
+panfrost_create_tess(struct pipe_context *pctx,
+                     struct panfrost_uncompiled_shader *so, nir_shader *nir,
+                     struct panfrost_context *ctx)
+{
+   struct panfrost_device *dev = pan_device(pctx->screen);
+
+   so->tess.prim = nir->info.tess._primitive_mode;
+   so->tess.spacing = nir->info.tess.spacing;
+   so->tess.point_mode = nir->info.tess.point_mode;
+   so->tess.ccw = nir->info.tess.ccw;
+
+   if (nir->info.stage == MESA_SHADER_TESS_EVAL) {
+      /* A TES that feeds the fragment shader is the draw's hardware vertex
+       * shader (PanVK's poly_nir_lower_tes(true)). Lower it here, not at
+       * compile time: pan_varying_collect_formats() below only understands
+       * vertex and fragment stages, and an empty layout would let the VS
+       * output lowering eliminate the position store (an empty binary). A TES
+       * in front of a geometry shader stays a TES; panfrost_lower_sw_tes turns
+       * it into a compute program at compile time. */
+      if (nir->info.next_stage != MESA_SHADER_GEOMETRY) {
+         NIR_PASS(_, nir, poly_nir_lower_tes, true);
+         NIR_PASS(_, nir, poly_nir_lower_sysvals);
+         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      }
+      return nir;
+   }
+
+   /* TCS: the compute program the draw launches once per patch. The TCS
+    * output layout, which the tessellator and the TES read. */
+   so->tess.output_patch_size = MAX2(nir->info.tess.tcs_vertices_out, 1);
+   so->tess.per_vertex_outputs = poly_tcs_per_vertex_outputs(nir);
+   so->tess.nr_patch_outputs = util_last_bit(nir->info.patch_outputs_written);
+   so->tess.output_stride = poly_tcs_output_stride(nir);
+
+   /* libpoly lowers the TCS outputs to global stores into the patch buffer.
+    * A patch is one workgroup, so a barrier over the output buffer has to be
+    * a real workgroup barrier when the patch spans more than one warp: Mali
+    * subgroups are 16 wide, and poly_nir_lower_tcs narrows to subgroup scope
+    * (AGX's 32-wide subgroup covers a patch). */
+   NIR_PASS(_, nir, poly_nir_lower_tcs, false);
+   if (so->tess.output_patch_size > pan_subgroup_size(dev->arch)) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, panfrost_widen_tcs_barrier,
+               nir_metadata_all, NULL);
+   }
+   NIR_PASS(_, nir, poly_nir_lower_sysvals);
+
+   nir->info.stage = MESA_SHADER_COMPUTE;
+   memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+   nir->info.workgroup_size[0] = so->tess.output_patch_size;
+   nir->info.workgroup_size[1] = 1;
+   nir->info.workgroup_size[2] = 1;
+   nir->info.workgroup_size_variable = false;
+   nir->xfb_info = NULL;
+
+   return nir;
+}
+
+/* PATCH: lower a geometry shader CSO with libpoly (see the top of this file).
+ * Returns the RAST program, which becomes so->nir; MAIN is compiled now, once:
+ * it has no key. The count/pre programs only serve transform feedback from the
+ * geometry shader, which is not wired up yet. */
+static nir_shader *
+panfrost_create_gs(struct pipe_context *pctx,
+                   struct panfrost_uncompiled_shader *so, nir_shader *nir)
+{
+   struct panfrost_context *ctx = pan_context(pctx);
+   struct poly_gs_info *info = rzalloc(so, struct poly_gs_info);
+   const uint64_t gs_outputs = nir->info.outputs_written;
+
+   so->gs.info = info;
+   so->gs.invocations = MAX2(nir->info.gs.invocations, 1);
+
+   uint64_t mediump_outputs = 0;
+   nir_shader_intrinsics_pass(nir, panfrost_gather_mediump_outputs,
+                              nir_metadata_all, &mediump_outputs);
+
+   nir_shader *count = NULL, *rast = NULL, *pre = NULL;
+   NIR_PASS(_, nir, poly_nir_lower_gs, &count, &rast, &pre, info);
+   ralloc_free(count);
+   ralloc_free(pre);
+
+   /* RAST: the hardware vertex shader of the draw. libpoly built it after
+    * this CSO was preprocessed, with variables of its own (the per-slot
+    * output temporaries, shader_temp): lower them like PanVK's
+    * panvk_lower_nir does, then preprocess it as the new shader it is. */
+   NIR_PASS(_, rast, poly_nir_lower_sysvals);
+   NIR_PASS(_, rast, nir_lower_global_vars_to_local);
+   pan_preprocess_nir(rast, pan_device(pctx->screen)->arch);
+   NIR_PASS(_, rast, nir_shader_intrinsics_pass, panfrost_drop_unwritten_output,
+            nir_metadata_control_flow, (void *)&gs_outputs);
+   NIR_PASS(_, rast, nir_opt_dce);
+
+   /* RAST is the vertex shader the fragment shader links against: narrow
+    * its mediump outputs the way the linker narrows a vertex shader's
+    * (pan_nir_lower_mediump_io), or a flat mediump input reads the low half
+    * of a 32-bit value (dEQP builtin_functions.*_mediump_geometry). */
+   NIR_PASS(_, rast, nir_shader_intrinsics_pass, panfrost_mark_mediump_output,
+            nir_metadata_all, &mediump_outputs);
+   rast->info.next_stage = MESA_SHADER_FRAGMENT;
+   pan_nir_lower_mediump_io(rast);
+
+   nir_shader_gather_info(rast, nir_shader_get_entrypoint(rast));
+   NIR_PASS(_, rast, nir_shader_intrinsics_pass, panfrost_fix_rast_output_base,
+            nir_metadata_control_flow, NULL);
+   ralloc_steal(so, rast);
+   so->gs.is_rast = true;
+
+   /* MAIN: once per input primitive and instance, one invocation per
+    * workgroup so the grid is the exact primitive/instance count. */
+   NIR_PASS(_, nir, poly_nir_lower_sysvals);
+   nir->info.stage = MESA_SHADER_COMPUTE;
+   memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+   nir->info.workgroup_size[0] = 1;
+   nir->info.workgroup_size[1] = 1;
+   nir->info.workgroup_size[2] = 1;
+   nir->info.workgroup_size_variable = false;
+   nir->xfb_info = NULL;
+
+   struct panfrost_uncompiled_shader *main = panfrost_alloc_shader(nir);
+   ralloc_steal(so, main);
+   ralloc_steal(main, nir);
+   struct panfrost_compiled_shader *v = panfrost_alloc_variant(main);
+   memset(v, 0, sizeof(*v));
+   panfrost_shader_get(pctx->screen, &ctx->shaders, &ctx->descs, main,
+                       &ctx->base.debug, v, 0);
+   ralloc_free(nir);
+   main->nir = NULL;
+
+   so->gs.main = main;
+   so->gs.main_cs = v;
+   so->nir = rast;
+   return rast;
 }
 
 static void *
@@ -808,29 +1187,33 @@ panfrost_create_shader_state(struct pipe_context *pctx,
          NIR_PASS(_, nir, panfrost_nir_lower_pls, pan_screen(pctx->screen));
    }
 
-   /* PATCH (pan_gs.h): what the draw path needs to know about the emulated stages. */
-   if (nir->info.stage == MESA_SHADER_GEOMETRY ||
-       nir->info.stage == MESA_SHADER_TESS_EVAL)
-      pan_gs_gather_info(nir, &so->gs);
+   /* PATCH: a geometry shader becomes its RAST program here (a vertex
+    * shader, so everything below treats it as one: the varying layout the
+    * fragment shader links against, the default variant) plus its MAIN
+    * compute program. A tessellation control shader becomes the compute
+    * program the draw launches once per patch; a tessellation evaluation
+    * shader keeps its stage (it is the draw's hardware vertex shader, lowered
+    * at compile time where the resource indices are already resolved). */
+   if (nir->info.stage == MESA_SHADER_GEOMETRY)
+      nir = panfrost_create_gs(pctx, so, nir);
+   else if (nir->info.stage == MESA_SHADER_TESS_CTRL ||
+            nir->info.stage == MESA_SHADER_TESS_EVAL)
+      nir = panfrost_create_tess(pctx, so, nir, pan_context(pctx));
 
-   if (nir->info.stage == MESA_SHADER_TESS_CTRL ||
+   if (nir->info.stage == MESA_SHADER_VERTEX ||
        nir->info.stage == MESA_SHADER_TESS_EVAL) {
-      so->tess.prim = nir->info.tess._primitive_mode;
-      so->tess.spacing = nir->info.tess.spacing;
-      so->tess.ccw = nir->info.tess.ccw;
-      so->tess.point_mode = nir->info.tess.point_mode;
-   }
-
-   if (nir->info.stage == MESA_SHADER_TESS_CTRL) {
-      so->tess.vertices_out = nir->info.tess.tcs_vertices_out;
-      so->tess.per_vertex_outputs = poly_tcs_per_vertex_outputs(nir);
-      so->tess.nr_patch_outputs = util_last_bit(nir->info.patch_outputs_written);
-      so->tess.output_stride = poly_tcs_output_stride(nir);
-   }
-
-   if (nir->info.stage == MESA_SHADER_VERTEX) {
+      /* PATCH: a lowered TES is a vertex shader by now (panfrost_create_tess),
+       * so this covers both the API VS and the TES-as-HW-VS layout. */
       struct pan_varying_layout *varying_layout = &so->vs_varying_layout;
-      pan_varying_collect_formats(varying_layout, nir, dev->arch, false);
+      /* PATCH: in front of a geometry or tessellation control shader the
+       * outputs are memory records (no hardware slots); the fragment shader
+       * links against the next stage's program instead. A TES that feeds the
+       * draw's hardware vertex shader keeps a real varying layout, like any
+       * VS. */
+      const bool sw = !so->gs.is_rast &&
+                      (nir->info.next_stage == MESA_SHADER_GEOMETRY ||
+                       nir->info.next_stage == MESA_SHADER_TESS_CTRL);
+      pan_varying_collect_formats(varying_layout, nir, dev->arch, sw);
       pan_build_varying_layout_compact(varying_layout, nir, dev->arch);
    }
 
@@ -888,6 +1271,16 @@ panfrost_delete_shader_state(struct pipe_context *pctx, void *so)
       panfrost_bo_unreference(so->linkage.bo);
    }
 
+   if (cso->gs.main) {
+      util_dynarray_foreach(&cso->gs.main->variants,
+                            struct panfrost_compiled_shader, so) {
+         panfrost_bo_unreference(so->bin.bo);
+         panfrost_bo_unreference(so->state.bo);
+         panfrost_bo_unreference(so->linkage.bo);
+      }
+      simple_mtx_destroy(&cso->gs.main->lock);
+   }
+
    if (cso->xfb) {
       panfrost_bo_unreference(cso->xfb->bin.bo);
       panfrost_bo_unreference(cso->xfb->state.bo);
@@ -910,12 +1303,18 @@ panfrost_link_shader(struct pipe_context *pctx, void** handles)
    if (!fs || fs->nir->info.separate_shader)
       return;
 
-   /* We only handle VS and FS for now, it's not clear how varying layout will
-    * fit when more shader types are supported.  So assert those are the only
-    * shaders present.
-    */
+   /* PATCH: with a geometry shader the fragment shader reads what its RAST
+    * program writes (libpoly, see the top of this file); with tessellation it
+    * reads what the TES writes, which is the draw's hardware vertex shader. */
+   if (handles[MESA_SHADER_GEOMETRY])
+      vs = handles[MESA_SHADER_GEOMETRY];
+   else if (handles[MESA_SHADER_TESS_EVAL])
+      vs = handles[MESA_SHADER_TESS_EVAL];
+
    for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
-      if (i != MESA_SHADER_VERTEX && i != MESA_SHADER_FRAGMENT)
+      if (i != MESA_SHADER_VERTEX && i != MESA_SHADER_FRAGMENT &&
+          i != MESA_SHADER_GEOMETRY && i != MESA_SHADER_TESS_CTRL &&
+          i != MESA_SHADER_TESS_EVAL)
          assert(handles[i] == NULL);
    }
 
@@ -999,8 +1398,9 @@ panfrost_shader_context_init(struct pipe_context *pctx)
    pctx->delete_fs_state = panfrost_delete_shader_state;
    pctx->bind_fs_state = panfrost_bind_fs_state;
 
-   /* PATCH (pan_gs.h): the emulated stages are ordinary CSOs here; the draw path runs them as
-    * compute jobs. */
+   /* PATCH: geometry shaders run through libpoly (see the top of this file).
+    * Tessellation's control stage is a compute program the draw launches; its
+    * evaluation stage is a vertex shader. */
    pctx->create_gs_state = panfrost_create_shader_state;
    pctx->delete_gs_state = panfrost_delete_shader_state;
    pctx->bind_gs_state = panfrost_bind_gs_state;

@@ -12,7 +12,6 @@
 #include "pan_mod_conv_cso.h"
 #include "pan_blend_cso.h"
 #include "pan_earlyzs.h"
-#include "pan_gs.h"  /* PATCH: emulated geometry/tessellation stages */
 #include "pan_encoder.h"
 #include "pan_job.h"
 #include "pan_resource.h"
@@ -227,25 +226,28 @@ struct panfrost_context {
    struct pipe_viewport_state pipe_viewport;
    struct pipe_scissor_state scissor;
 
-   /* PATCH (pan_gs.h): gl_ViewportIndex from the emulated geometry stage needs the whole
-    * viewport array, not just the one the draw uses. */
+   /* PATCH: the whole viewport/scissor arrays (gl_ViewportIndex from a geometry shader can
+    * pick any of them). */
    struct pipe_viewport_state viewports[PIPE_MAX_VIEWPORTS];
    struct pipe_scissor_state scissors[PIPE_MAX_VIEWPORTS];
 
-   /* PATCH: tessellation. The patch size the state tracker sets, the default levels, and the
-    * heap the tessellator allocates domain points from (one per context, reset per batch). */
+   /* PATCH: tessellation state from the state tracker (patch size, default levels). */
    unsigned char patch_vertices;
    float default_outer_level[4];
    float default_inner_level[2];
-   struct panfrost_bo *tess_heap;
 
-   /* PATCH (pan_gs.h): the per-draw parameters of the emulated stages, for their GS_PARAMS
-    * sysval. */
-   uint64_t emu_params[MESA_SHADER_STAGES];
-
-   /* PATCH: emulated geometry shaders can overflow a stream output buffer without the hardware
-    * telling us (the emulation writes the indices itself). */
-   uint64_t tf_prims_overflowed;
+   /* PATCH: geometry/tessellation shaders through libpoly (the PanVK v9
+    * design, see panfrost_launch_gs_prerast and panfrost_launch_tess). Per-draw
+    * values behind the PAN_SYSVAL_POLY* sysvals: the vertex/geometry/tess
+    * parameter buffers, the first vertex of the software vertex shader's index
+    * fetch, and the provoking-vertex mode. */
+   struct {
+      uint64_t vertex_params;
+      uint64_t geometry_params;
+      uint64_t tess_params;
+      uint32_t first_vertex;
+      uint32_t provoking_last;
+   } poly;
    struct pipe_blend_color blend_color;
    struct panfrost_zsa_state *depth_stencil;
    struct pipe_stencil_ref stencil_ref;
@@ -350,6 +352,12 @@ enum {
    PAN_SYSVAL_NUM_VERTICES = 18,
    PAN_SYSVAL_PRINTF_BUFFER = 19,
    PAN_SYSVAL_IMAGE_SAMPLES = 20,
+   /* PATCH: libpoly geometry/tessellation. POLY = {vertex params, geometry
+    * params} (64-bit each), POLY_DRAW = {first vertex, provoking last},
+    * POLY_TESS = the tessellation parameters. */
+   PAN_SYSVAL_POLY = 21,
+   PAN_SYSVAL_POLY_DRAW = 22,
+   PAN_SYSVAL_POLY_TESS = 23,
 };
 
 #define PAN_TXS_SYSVAL_ID(texidx, dim, is_array)                               \
@@ -409,14 +417,6 @@ struct panfrost_fs_key {
 
    bool line_smooth;
 
-   /* PATCH: behind the emulated geometry/tessellation stages (pan_gs.h).
-    * emulated_producer: the varyings come from the emulation, so gl_Layer /
-    * gl_ViewportIndex move to the slots it writes them in;
-    * viewport_clip: gl_ViewportIndex needs a per-viewport discard.
-    */
-   bool emulated_producer;
-   bool viewport_clip;
-
    /* The VS varying layout determines how the FS is compiled (LD_VAR vs
     * LD_VAR_BUF and byte offsets). Include the full layout in the key so
     * the disk cache and in-memory variant cache correctly distinguish FS
@@ -435,27 +435,17 @@ struct panfrost_vs_key {
     * interpolation, starting at VARYING_SLOT_VAR0 */
    uint32_t noperspective_varyings;
 
-   /* PATCH: with a geometry/tessellation stage the vertex shader hands clip
-    * space to the emulation instead of the viewport transform (pan_gs.h). */
-   bool keep_clip_space;
-};
-
-/* PATCH: keys for the emulated stages (pan_gs.h). */
-struct panfrost_gs_key {
-   uint32_t noperspective_varyings;
-};
-
-struct panfrost_tess_key {
-   /* Nothing yet: the tessellation stages are keyed by their own NIR. */
-   uint8_t _unused;
+   /* PATCH: a stage in front of a geometry or tessellation shader, so this is
+    * libpoly's software vertex shader: a compute program that fetches its
+    * attributes by explicit index and stores its outputs to memory for the
+    * next stage. */
+   bool sw_for_gs;
 };
 
 struct panfrost_shader_key {
    union {
       struct panfrost_vs_key vs;
       struct panfrost_fs_key fs;
-      struct panfrost_gs_key gs;
-      struct panfrost_tess_key tess;
    };
 };
 
@@ -512,14 +502,36 @@ struct panfrost_uncompiled_shader {
     * interpolation, starting at VARYING_SLOT_VAR0 */
    uint32_t noperspective_varyings;
 
-   /* PATCH: the emulated geometry/tessellation stages (pan_gs.h). */
-   struct pan_gs_info gs;
+   /* PATCH: a geometry shader CSO, lowered by libpoly at create time
+    * (panfrost_create_gs). nir is then the RAST program: a hardware vertex
+    * shader that re-runs the geometry shader for the one output vertex it
+    * shades, read from the index buffer MAIN wrote. main is the MAIN program,
+    * a compute shader run once per input primitive and instance. */
    struct {
-      enum tess_primitive_mode prim;
-      enum gl_tess_spacing spacing;
-      bool ccw, point_mode;
-      /* Tess control only. */
-      unsigned vertices_out;
+      bool is_rast;
+      struct panfrost_uncompiled_shader *main;
+      struct panfrost_compiled_shader *main_cs;
+      /* struct poly_gs_info, opaque here (poly_nir.h needs nir.h). */
+      void *info;
+      unsigned invocations;
+   } gs;
+
+   /* PATCH: a tessellation control or evaluation shader, lowered by libpoly
+    * (panfrost_create_tess). A TCS is a compute shader run once per output
+    * vertex of a patch; a TES is either the draw's hardware vertex shader
+    * (poly_nir_lower_tes(true), like any VS) or, in front of a geometry shader,
+    * libpoly's software one. The fields below are what the draw path needs to
+    * build the tessellator parameters (both stages carry them, a TES may be
+    * linked without a TCS in GL, where the state tracker fills in defaults). */
+   struct {
+      /* Output primitive mode, spacing, point mode and winding of the
+       * tessellated patch (TES wins over TCS, as in PanVK/asahi). */
+      unsigned prim;
+      unsigned spacing;
+      bool point_mode;
+      bool ccw;
+      /* From a TCS: vertices per output patch and the TCS output layout. */
+      unsigned output_patch_size;
       uint64_t per_vertex_outputs;
       unsigned nr_patch_outputs;
       unsigned output_stride;
@@ -665,6 +677,48 @@ panfrost_dirty_state_all(struct panfrost_context *ctx)
 
    for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i)
       ctx->dirty_shader[i] = (enum pan_dirty_shader)~0;
+}
+
+/* PATCH: libpoly geometry shaders. The draw allocates this much after its
+ * struct poly_geometry_params: the provoking-vertex mode (a 1-bit value the
+ * sysval path cannot carry) and a sink for the pipeline-statistics counters
+ * libpoly bumps (no statistics queries yet). */
+#define PAN_POLY_GP_PROVOKING_LAST 0
+#define PAN_POLY_GP_STATS          64
+#define PAN_POLY_GP_EXTRA_SIZE     256
+
+/* PATCH: the stage whose program is the draw's hardware vertex shader: the
+ * geometry shader (its RAST program) when one is bound, else the tessellation
+ * evaluation shader when one is bound (tessellation draws the tessellated
+ * domain through it), else the vertex shader. Resources, push uniforms and the
+ * varying layout the fragment shader reads all follow it. */
+static inline mesa_shader_stage
+panfrost_hw_vs_stage(const struct panfrost_context *ctx)
+{
+   if (ctx->uncompiled[MESA_SHADER_GEOMETRY])
+      return MESA_SHADER_GEOMETRY;
+   if (ctx->uncompiled[MESA_SHADER_TESS_EVAL])
+      return MESA_SHADER_TESS_EVAL;
+   return MESA_SHADER_VERTEX;
+}
+
+/* PATCH: the stage that feeds a later emulated stage (the geometry or
+ * tessellation control shader), whose software vertex shader runs as compute
+ * before it: the vertex shader, or the tessellation evaluation shader in front
+ * of a geometry shader. */
+static inline mesa_shader_stage
+panfrost_sw_stage(const struct panfrost_context *ctx)
+{
+   if (ctx->uncompiled[MESA_SHADER_GEOMETRY] &&
+       ctx->uncompiled[MESA_SHADER_TESS_EVAL])
+      return MESA_SHADER_TESS_EVAL;
+   return MESA_SHADER_VERTEX;
+}
+
+static inline struct panfrost_compiled_shader *
+panfrost_hw_vs(const struct panfrost_context *ctx)
+{
+   return ctx->prog[panfrost_hw_vs_stage(ctx)];
 }
 
 static inline void

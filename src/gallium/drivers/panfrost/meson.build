@@ -26,7 +26,6 @@ files_panfrost = files(
   'pan_nir_lower_pls.c',
   'pan_nir_lower_sysvals.c',
   'pan_nir_lower_res_indices.c',
-  'pan_nir_lower_gs.c',  # PATCH: emulated geometry/tessellation stages (libpoly, see pan_gs.h)
 )
 
 panfrost_includes = [
@@ -128,7 +127,7 @@ libpanfrost = static_library(
   c_args : [c_msvc_compat_args, compile_args_panfrost],
   cpp_args : [panfrost_cpp_args],
   gnu_symbol_visibility : 'hidden',
-  link_with: [libpanfrost_versions, libpoly_nir],  # PATCH: libpoly GS/TS lowering
+  link_with: [libpanfrost_versions, libpoly_nir],  # PATCH: libpoly geometry shaders
 )
 
 driver_panfrost = declare_dependency(
