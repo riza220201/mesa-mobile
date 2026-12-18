@@ -1285,6 +1285,18 @@ panfrost_create_gs(struct pipe_context *pctx,
    nir_shader_intrinsics_pass(nir, panfrost_gather_mediump_outputs,
                               nir_metadata_all, &mediump_outputs);
 
+   /* libpoly's pre-GS program iterates the geometry shader's active streams
+    * (poly_pre_gs's poly_foreach_xfb(streams, i)) and does its per-stream work
+    * inside that loop. GL's linker (gl_nir_linker.c's
+    * validate_geometry_shader_emissions) sets active_stream_mask only for the
+    * explicit EmitStreamVertex/EndStreamPrimitive form, so a program written
+    * with plain EmitVertex()/EndPrimitive() ends up with an empty mask and
+    * nothing would ever be counted or captured: stream 0 is active by
+    * definition (EmitVertex == EmitStreamVertex(0)). Must be set before the
+    * lowering, which clones the shader into its count/pre/rast programs. */
+   if (!nir->info.gs.active_stream_mask)
+      nir->info.gs.active_stream_mask = 1;
+
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    NIR_PASS(_, nir, poly_nir_lower_gs, &count, &rast, &pre, info);
    ralloc_free(count);

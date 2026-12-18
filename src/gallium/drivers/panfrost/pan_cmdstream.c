@@ -3157,7 +3157,26 @@ panfrost_update_streamout_offsets(struct panfrost_context *ctx)
       if (!ctx->streamout.targets[i])
          continue;
 
-      pan_so_target(ctx->streamout.targets[i])->offset += count;
+      struct panfrost_streamout_target *so =
+         pan_so_target(ctx->streamout.targets[i]);
+
+      /* A capture that would overrun the bound buffer is truncated to whole
+       * primitives (panfrost_xfb_capture_clamp does the same for the capture
+       * job itself), so the counter the state tracker reports matches the
+       * bytes actually written. */
+      unsigned stride =
+         ctx->uncompiled[MESA_SHADER_VERTEX]
+            ? ctx->uncompiled[MESA_SHADER_VERTEX]->stream_output.stride[i] * 4
+            : 0;
+      uint64_t room = so->base.buffer_size - so->offset;
+      unsigned count_here = count;
+
+      if (stride && room < (uint64_t)count * stride) {
+         count_here = room / stride;
+         ctx->tf_overflowed = true;
+      }
+
+      so->offset += count_here;
    }
 }
 
@@ -3380,6 +3399,25 @@ panfrost_launch_xfb(struct panfrost_batch *batch,
 
    struct panfrost_uncompiled_shader *vs_uncompiled =
       ctx->uncompiled[MESA_SHADER_VERTEX];
+
+   /* PATCH: never capture past a bound stream. The capture job writes
+    * (instance * count + vertex) * stride, so the clamp covers every instance
+    * of the draw and rounds down to whole primitives: no primitive is written
+    * partially, and the last primitive that does not fit entirely is not
+    * written at all (the GL transform-feedback overflow rule). */
+   {
+      const struct pipe_stream_output_info *so = &vs_uncompiled->stream_output;
+      const unsigned vpp = mesa_vertices_per_prim(info->mode);
+      const unsigned fitted = panfrost_xfb_capture_clamp(ctx, so, count, vpp);
+
+      if (fitted < count) {
+         ctx->tf_overflowed = true;
+         count = fitted;
+         if (!count)
+            return;
+      }
+   }
+
    struct panfrost_compiled_shader *vs = ctx->prog[MESA_SHADER_VERTEX];
 
    vs_uncompiled->xfb->stream_output = vs->stream_output;

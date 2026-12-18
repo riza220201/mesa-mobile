@@ -273,6 +273,11 @@ struct panfrost_context {
          bool xfb;      /* advance the targets, count into tf_prims_generated */
       } slot[PAN_TESS_RB_SLOTS];
    } tess_rb;
+
+   /* PATCH: an overrunning transform-feedback capture was truncated to whole
+    * primitives (panfrost_xfb_capture_clamp). */
+   bool tf_overflowed;
+
    struct pipe_blend_color blend_color;
    struct panfrost_zsa_state *depth_stencil;
    struct pipe_stencil_ref stencil_ref;
@@ -677,6 +682,13 @@ void panfrost_tess_resolve(struct panfrost_context *ctx);
 int panfrost_tess_rb_alloc(struct panfrost_context *ctx,
                            struct panfrost_batch *batch, uint8_t vpp,
                            bool queries, bool xfb);
+
+/* PATCH: how many captured vertices fit the bound transform-feedback streams,
+ * rounded down to whole output primitives. GL requires that a primitive which
+ * does not fit entirely is not written at all. */
+unsigned panfrost_xfb_capture_clamp(struct panfrost_context *ctx,
+                                    const struct pipe_stream_output_info *so,
+                                    unsigned count, unsigned vpp);
 
 void panfrost_update_shader_variant(struct panfrost_context *ctx,
                                     mesa_shader_stage type);

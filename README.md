@@ -61,17 +61,22 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
   match. Tessellation: the 1,044-case dEQP GLES 3.1 tessellation suite is
   **1,032 pass / 8 fail / 4 skip**, against the r54p1 blob's 832 / 0 / 212 on
   the same cases, and the eight failures are geometry-shader features, not
-  tessellation. The whole dEQP `geometry_shading` group is **201 pass / 5 fail
-  / 1 skip** (it was 188 / 23 / 22), and the five left are transform feedback
-  from a geometry shader, the two primitive counters with a geometry shader,
-  and a primitive restart in front of one. Layered rendering works through the
+  tessellation. The whole dEQP `geometry_shading` group is **204 pass / 3 fail
+  / 0 skip** (it was 188 / 23 / 22), and the three left are the two primitive
+  counters with a geometry shader and a primitive restart in front of one.
+  Transform feedback through a vertex shader survives an overrunning capture:
+  the capture is truncated to whole output primitives (a primitive that does
+  not fit entirely is not written at all, as the GL overflow rule requires),
+  the CPU's capture offsets truncate the same way, and the primitive counters
+  report the truncated count, which is what the dEQP overflow cases check.
+  Layered rendering works through the
   tiler's per-layer primitive lists: one draw, one frame descriptor and one
   fragment job per layer, with a fragment shader's `gl_Layer` read back from
   the frame descriptor. With the knob off the driver advertises ES 3.1 and the
   AOSP mustpass is at the baseline; with it on it reports ES 3.2 and GLSL ES
   3.20 plus both stage extensions.
-- Known holes: ES-3.2-only titles (above), transform feedback from a geometry
-  shader and the primitive counters that go with it, one D3D translation-layer
+- Known holes: ES-3.2-only titles (above), the primitive counters and
+  transform feedback that go with a geometry shader, one D3D translation-layer
   title, and real MSRTT anti-aliasing resolve.
 
 ## What is patched
@@ -164,6 +169,18 @@ On top of Mesa 27.0.0-devel (the tree in this repository):
   reads the frame descriptor's frame argument, which is the layer its fragment
   job writes. Valhall only; the older generations have no layer count in the
   tiler context.
+- **Transform-feedback overflow**: the capture compute job writes
+  `(instance * num_vertices + vertex) * stride`, so a stream smaller than the
+  draw was written past its end and the last primitive landed half in the
+  buffer. The capture is clamped to the room left in each bound stream,
+  divided by that stream's vertex stride and rounded down to the output
+  primitive's vertex count, covering every instance of the draw; the CPU's
+  capture offsets clamp the same way so the next capture starts where the
+  buffer actually ended, and the primitive counters report the truncated
+  count. Also set a geometry shader's active stream mask to stream 0 when the
+  linker left it empty: the mask is only filled for explicit
+  `EmitStreamVertex` calls, but the geometry shader's per-stream side effects
+  are keyed on it, so a plain `EmitVertex()` shader silently had none.
 - **Fixes**: narrow ASTC decode on v9, PUBG's MSRTT anti-aliasing hang (with a
   driconf entry), plus the usual `PAN_MESA_DEBUG` / `debug.mesa.*` knobs.
 

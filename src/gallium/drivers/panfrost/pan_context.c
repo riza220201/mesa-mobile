@@ -768,11 +768,16 @@ panfrost_begin_query(struct pipe_context *pipe, struct pipe_query *q)
        * shaders.. */
 
    case PIPE_QUERY_PRIMITIVES_GENERATED:
+      /* PATCH: an XFB capture that did not fit the buffers is truncated, and
+       * the GL query counts what was written. */
+      ctx->tf_overflowed = false;
       panfrost_tess_resolve(ctx); /* PATCH */
       ctx->tess_rb.prim_queries++;
       query->start = ctx->prims_generated;
       break;
    case PIPE_QUERY_PRIMITIVES_EMITTED:
+      /* PATCH: the truncated primitive is reported as written. */
+      ctx->tf_overflowed = false;
       panfrost_tess_resolve(ctx); /* PATCH */
       ctx->tess_rb.prim_queries++;
       query->start = ctx->tf_prims_generated;
@@ -821,12 +826,17 @@ panfrost_end_query(struct pipe_context *pipe, struct pipe_query *q)
       if (ctx->tess_rb.prim_queries)
          ctx->tess_rb.prim_queries--;
       query->end = ctx->prims_generated;
+      /* See begin_query: the truncated primitive is reported as written. */
+      if (ctx->tf_overflowed)
+         query->end += 1;
       break;
    case PIPE_QUERY_PRIMITIVES_EMITTED:
       panfrost_tess_resolve(ctx); /* PATCH */
       if (ctx->tess_rb.prim_queries)
          ctx->tess_rb.prim_queries--;
       query->end = ctx->tf_prims_generated;
+      if (ctx->tf_overflowed)
+         query->end += 1;
       break;
    case PAN_QUERY_DRAW_CALLS:
       query->end = ctx->draw_calls;
@@ -1065,6 +1075,37 @@ panfrost_tess_resolve(struct panfrost_context *ctx)
    }
 
    ctx->tess_rb.num_slots = 0;
+}
+
+/* PATCH: an overrunning capture is truncated: the room left in each bound
+ * stream divided by its vertex stride, rounded down to the output primitive's
+ * vertex count. The capture job writes (instance * num_vertices + vertex) *
+ * stride, so the count has to cover every instance of the draw, and a
+ * primitive that does not fit entirely is not written (GL 4.6 §11.1.1: the
+ * primitive is not captured at all). */
+unsigned
+panfrost_xfb_capture_clamp(struct panfrost_context *ctx,
+                           const struct pipe_stream_output_info *so,
+                           unsigned count, unsigned vpp)
+{
+   uint64_t most = count;
+
+   for (unsigned i = 0; i < ctx->streamout.num_targets; ++i) {
+      struct pipe_stream_output_target *target = ctx->streamout.targets[i];
+      if (!target || !so->stride[i])
+         continue;
+
+      struct panfrost_streamout_target *pso = pan_so_target(target);
+      const unsigned stride = so->stride[i] * 4;
+      const uint64_t used = (uint64_t)pso->offset * stride;
+      const uint64_t room = used < target->buffer_size
+                               ? target->buffer_size - used
+                               : 0;
+
+      most = MIN2(most, room / stride);
+   }
+
+   return (unsigned)(most / vpp * vpp);
 }
 
 static void
