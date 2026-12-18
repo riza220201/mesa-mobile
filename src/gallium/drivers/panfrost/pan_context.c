@@ -622,6 +622,8 @@ panfrost_destroy(struct pipe_context *pipe)
    panfrost_bo_unreference(panfrost->printf.bo);
    if (panfrost->tess_rb.bo)
       panfrost_bo_unreference(panfrost->tess_rb.bo);
+   if (panfrost->gs_rb.bo)
+      panfrost_bo_unreference(panfrost->gs_rb.bo);
 
    if (panfrost->writers)
       _mesa_hash_table_destroy(panfrost->writers, NULL);
@@ -772,7 +774,9 @@ panfrost_begin_query(struct pipe_context *pipe, struct pipe_query *q)
        * the GL query counts what was written. */
       ctx->tf_overflowed = false;
       panfrost_tess_resolve(ctx); /* PATCH */
+      panfrost_gs_resolve(ctx);   /* PATCH */
       ctx->tess_rb.prim_queries++;
+      ctx->gs_rb.prim_queries++;
       query->start = ctx->prims_generated;
       break;
    case PIPE_QUERY_PRIMITIVES_EMITTED:
@@ -823,8 +827,11 @@ panfrost_end_query(struct pipe_context *pipe, struct pipe_query *q)
    }
    case PIPE_QUERY_PRIMITIVES_GENERATED:
       panfrost_tess_resolve(ctx); /* PATCH */
+      panfrost_gs_resolve(ctx);   /* PATCH */
       if (ctx->tess_rb.prim_queries)
          ctx->tess_rb.prim_queries--;
+      if (ctx->gs_rb.prim_queries)
+         ctx->gs_rb.prim_queries--;
       query->end = ctx->prims_generated;
       /* See begin_query: the truncated primitive is reported as written. */
       if (ctx->tf_overflowed)
@@ -1075,6 +1082,72 @@ panfrost_tess_resolve(struct panfrost_context *ctx)
    }
 
    ctx->tess_rb.num_slots = 0;
+}
+
+/* PATCH: a slot for one geometry-shader draw whose primitives-generated
+ * counter the CPU will need (PRIMITIVES_GENERATED/EMITTED queries running).
+ * Returns the slot's GPU address in *out_addr, or false when the buffer cannot
+ * be created or is full; the caller then sends the counter to the sink. */
+bool
+panfrost_gs_rb_alloc(struct panfrost_context *ctx,
+                     struct panfrost_batch *batch, uint64_t *out_addr)
+{
+   struct panfrost_device *dev = pan_device(ctx->base.screen);
+
+   if (!ctx->gs_rb.bo) {
+      ctx->gs_rb.bo = panfrost_bo_create(
+         dev, PAN_GS_RB_SLOTS * PAN_GS_RB_SLOT_SIZE, 0,
+         "Geometry shader readback");
+      if (ctx->gs_rb.bo && !ctx->gs_rb.bo->ptr.cpu &&
+          panfrost_bo_mmap(ctx->gs_rb.bo)) {
+         panfrost_bo_unreference(ctx->gs_rb.bo);
+         ctx->gs_rb.bo = NULL;
+      }
+      if (!ctx->gs_rb.bo)
+         return false;
+   }
+
+   /* Full: the slots in use belong to batches already queued, not to this
+    * one, so resolving them here would flush the batch being built. */
+   if (ctx->gs_rb.num_slots >= PAN_GS_RB_SLOTS)
+      return false;
+
+   unsigned i = ctx->gs_rb.num_slots++;
+   ctx->gs_rb.slot[i].queries = true;
+   memset((uint8_t *)ctx->gs_rb.bo->ptr.cpu + i * PAN_GS_RB_SLOT_SIZE, 0,
+          PAN_GS_RB_SLOT_SIZE);
+   panfrost_batch_write_bo(batch, ctx->gs_rb.bo);
+   *out_addr = ctx->gs_rb.bo->ptr.gpu + i * PAN_GS_RB_SLOT_SIZE;
+   return true;
+}
+
+/* PATCH: fold the GPU-side results of the pending geometry-shader draws into
+ * the CPU state (prims_generated). Flushes and waits, like
+ * panfrost_tess_resolve, so it is only called around primitive queries. */
+void
+panfrost_gs_resolve(struct panfrost_context *ctx)
+{
+   if (!ctx->gs_rb.num_slots)
+      return;
+
+   panfrost_flush_all_batches(ctx, "Geometry shader readback");
+   panfrost_bo_wait(ctx->gs_rb.bo, INT64_MAX, true);
+
+   const uint8_t *base = ctx->gs_rb.bo->ptr.cpu;
+   for (unsigned i = 0; i < ctx->gs_rb.num_slots; i++) {
+      const uint8_t *slot = base + i * PAN_GS_RB_SLOT_SIZE;
+      const uint32_t *prims =
+         (const uint32_t *)(slot + PAN_GS_RB_PRIMS);
+
+      /* poly_pre_gs adds the primitives generated per active stream to
+       * prims_generated_counter; PRIMITIVES_GENERATED counts every stream. */
+      if (ctx->gs_rb.slot[i].queries) {
+         for (unsigned s = 0; s < 4; s++)
+            ctx->prims_generated += prims[s];
+      }
+   }
+
+   ctx->gs_rb.num_slots = 0;
 }
 
 /* PATCH: an overrunning capture is truncated: the room left in each bound

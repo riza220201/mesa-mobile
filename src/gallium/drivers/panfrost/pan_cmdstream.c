@@ -53,6 +53,7 @@
 #endif
 
 #include "poly/geometry.h"   /* PATCH: libpoly geometry/tessellation shaders */
+#include "poly/prim.h"       /* PATCH: poly_vertex_id_for_topology */
 #include "poly/nir/poly_nir.h"
 #include "poly/tessellator.h"
 #include "libpan/geometry_helper.h" /* PATCH: panlib_tes_xfb_params */
@@ -3137,6 +3138,16 @@ panfrost_statistics_record(struct panfrost_context *ctx,
    if (!ctx->active_queries)
       return;
 
+#if PAN_ARCH == 9
+   /* PATCH: with a geometry shader the input primitives are counted by
+    * libpoly's pre-GS program (its counter covers the whole draw, including
+    * every instance); without one the CPU counts them. A tessellated draw's
+    * primitives are counted when its results are read back
+    * (panfrost_tess_resolve). */
+   if (ctx->uncompiled[MESA_SHADER_GEOMETRY])
+      return;
+#endif
+
    uint32_t prims = u_prims_for_vertices(info->mode, draw->count);
    ctx->prims_generated += prims;
 
@@ -3486,13 +3497,119 @@ panfrost_rast_prim(struct panfrost_context *ctx, enum mesa_prim prim)
  * out_draw become the rasterization draw over out_indices. Returns false when there is
  * nothing to draw.
  */
+/* PATCH: primitive restart in front of a geometry shader. libpoly assembles
+ * the GS input primitives straight from the index buffer and ignores restart
+ * indices, so an indexed strip with restarts gave the GS wrong primitives and
+ * primitive IDs (dEQP geometry_shading.basic.primitive_id_in_restarted). The
+ * fix is what PanVK's unroll_restart_v9 does with panlib_unroll_restart: turn
+ * the strip into a decomposed list without restarts first, one primitive
+ * stream running across the segments so gl_PrimitiveIDIn keeps counting
+ * (splitting into several draws would restart it). The GPU kernel is not
+ * needed here: GL's index data is CPU-visible, so the rewrite happens on the
+ * host and lands in the batch pool. */
+static bool
+panfrost_gs_unroll_restart(struct panfrost_batch *batch,
+                           const struct pipe_draw_info *info,
+                           const struct pipe_draw_start_count_bias *draw,
+                           enum mesa_prim *out_mode, unsigned *out_count,
+                           uint64_t *out_indices)
+{
+   struct panfrost_context *ctx = batch->ctx;
+   const enum mesa_prim mode = info->mode;
+   const enum mesa_prim decomp = u_decomposed_prim(mode);
+   const unsigned per_prim = mesa_vertices_per_prim(decomp);
+   const unsigned isz = info->index_size;
+   const unsigned restart = info->restart_index;
+   const bool flatshade_first = ctx->rasterizer->base.flatshade_first;
+
+   if (!isz || !info->primitive_restart || !per_prim)
+      return false;
+
+   struct pipe_transfer *transfer = NULL;
+   const void *map;
+   if (info->has_user_indices) {
+      map = (const uint8_t *)info->index.user + draw->start * isz;
+   } else {
+      map = pipe_buffer_map_range(&ctx->base, info->index.resource,
+                                  (unsigned)(draw->start * isz),
+                                  (unsigned)(draw->count * isz), PIPE_MAP_READ,
+                                  &transfer);
+      if (!map)
+         return false;
+   }
+
+   const unsigned count = draw->count;
+   /* The rewritten draw is a list without restarts: each segment decomposes
+    * into at most the primitives the whole vertex count yields. */
+   const unsigned max_indices =
+      u_decomposed_prims_for_vertices(mode, count) * per_prim;
+   struct pan_ptr out = pan_pool_alloc_aligned(
+      &batch->pool.base, (size_t)MAX2(max_indices * isz, isz), isz);
+   if (!out.cpu) {
+      if (transfer)
+         pipe_buffer_unmap(&ctx->base, transfer);
+      return false;
+   }
+
+   unsigned n_out = 0;
+   unsigned start = 0;
+   for (unsigned i = 0; i <= count; i++) {
+      bool cut = i == count;
+      if (!cut) {
+         uint32_t v = isz == 1   ? ((const uint8_t *)map)[i]
+                      : isz == 2 ? ((const uint16_t *)map)[i]
+                                 : ((const uint32_t *)map)[i];
+         cut = v == restart;
+      }
+      if (!cut)
+         continue;
+
+      const unsigned subcount = i - start;
+      /* A restart ends a line loop: the segments between restarts are line
+       * strips, not closed loops (GL 4.6 10.1.2). */
+      const enum mesa_prim seg_mode =
+         mode == MESA_PRIM_LINE_LOOP ? MESA_PRIM_LINE_STRIP : mode;
+      const unsigned subprims =
+         u_decomposed_prims_for_vertices(seg_mode, subcount);
+      for (unsigned p_ = 0; p_ < subprims; p_++) {
+         for (unsigned vtx = 0; vtx < per_prim; vtx++) {
+            unsigned id = poly_vertex_id_for_topology(
+               seg_mode, flatshade_first, p_, vtx, subprims);
+            unsigned seg_idx = start + id;
+            uint32_t v = isz == 1   ? ((const uint8_t *)map)[seg_idx]
+                         : isz == 2 ? ((const uint16_t *)map)[seg_idx]
+                                    : ((const uint32_t *)map)[seg_idx];
+            unsigned dst = n_out + p_ * per_prim + vtx;
+            if (isz == 1)
+               ((uint8_t *)out.cpu)[dst] = v;
+            else if (isz == 2)
+               ((uint16_t *)out.cpu)[dst] = v;
+            else
+               ((uint32_t *)out.cpu)[dst] = v;
+         }
+      }
+      n_out += subprims * per_prim;
+      start = i + 1;
+   }
+
+   if (transfer)
+      pipe_buffer_unmap(&ctx->base, transfer);
+
+   *out_mode = decomp;
+   *out_count = n_out;
+   *out_indices = out.gpu;
+   return true;
+}
+
 static bool
 panfrost_prepare_gs(struct panfrost_batch *batch,
                     const struct pipe_draw_info *info,
                     const struct pipe_draw_start_count_bias *draw,
                     struct pipe_draw_info *out_info,
                     struct pipe_draw_start_count_bias *out_draw,
-                    uint64_t *out_indices)
+                    uint64_t *out_indices,
+                    struct pipe_draw_start_count_bias *out_in_draw,
+                    enum mesa_prim *out_in_mode)
 {
    struct panfrost_context *ctx = batch->ctx;
    const struct panfrost_uncompiled_shader *vs =
@@ -3500,12 +3617,20 @@ panfrost_prepare_gs(struct panfrost_batch *batch,
    const struct panfrost_uncompiled_shader *gs =
       ctx->uncompiled[MESA_SHADER_GEOMETRY];
    const struct poly_gs_info *gsi = gs->gs.info;
-   const enum mesa_prim in_prim = info->mode;
+   enum mesa_prim in_prim = info->mode;
 
-   if (info->index_size && info->primitive_restart &&
-       in_prim != u_decomposed_prim(in_prim))
-      mesa_logw_once("panfrost: primitive restart in front of a geometry "
-                     "shader is not supported yet");
+   /* PATCH: primitive restart in front of a geometry shader is unrolled into
+    * a decomposed list by the CPU (panfrost_gs_unroll_restart above). The
+    * unrolled indices and draw replace the caller's for everything below. */
+   struct pipe_draw_start_count_bias unrolled_draw = *draw;
+   uint64_t unrolled_indices = 0;
+   if (panfrost_gs_unroll_restart(batch, info, draw, &in_prim,
+                                  &unrolled_draw.count, &unrolled_indices)) {
+      draw = &unrolled_draw;
+      batch->indices = unrolled_indices;
+   }
+   *out_in_draw = *draw;
+   *out_in_mode = in_prim;
 
    if (!u_decomposed_prims_for_vertices(in_prim, draw->count))
       return false;
@@ -3574,6 +3699,19 @@ panfrost_prepare_gs(struct panfrost_batch *batch,
    }
    params.xfb_any_overflow = sink + 56;
    params.count_buffer_stride = gsi->count_words * 4;
+
+   /* PATCH: the primitives-generated counters are GPU-written by libpoly's
+    * pre-GS program. With a primitive query running, send them to this draw's
+    * CPU-visible readback slot so panfrost_gs_resolve() can add them to
+    * ctx->prims_generated; otherwise the scratch sink. Each stream has its own
+    * word (poly_pre_gs bumps prims_generated_counter[i]). */
+   if (ctx->active_queries && ctx->gs_rb.prim_queries) {
+      uint64_t slot;
+      if (panfrost_gs_rb_alloc(ctx, batch, &slot)) {
+         for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i)
+            params.prims_generated_counter[i] = slot + 4 * i;
+      }
+   }
 
    poly_geometry_params_set_draw(&params, in_prim, gsi->shape,
                                  gsi->max_indices, draw->count,
@@ -3661,15 +3799,51 @@ panfrost_launch_gs_prerast(struct panfrost_batch *batch,
       batch->compute_count++;
    }
 
-   if (!gs->gs.main_cs->bin.gpu)
-      return;
-
    struct panfrost_compiled_shader *rast = ctx->prog[st];
    uint64_t saved_rsd = batch->rsd[st];
    uint64_t saved_ubo = batch->uniform_buffers[st];
    uint64_t saved_push = batch->push_uniforms[st];
    unsigned saved_nr_push = batch->nr_push_uniforms[st];
    unsigned saved_nr_ubos = batch->nr_uniform_buffers[st];
+
+   /* PATCH: libpoly's pre-GS programs run between the vertex shader and MAIN,
+    * with the geometry stage's resources (their sysvals carry the geometry
+    * parameters, the readback slot included). COUNT (only when the output
+    * topology is not statically known) writes the per-uniform count buffer;
+    * PRE bumps the primitives-generated counter and sets up the output draw.
+    * Both are skipped when empty (a static topology has no count buffer). */
+   if (gs->gs.count_cs && gs->gs.count_cs->bin.gpu) {
+      ctx->prog[st] = gs->gs.count_cs;
+      batch->rsd[st] = panfrost_emit_compute_shader_meta(batch, st);
+      batch->uniform_buffers[st] = panfrost_emit_const_buf(
+         batch, st, &batch->nr_uniform_buffers[st], &batch->push_uniforms[st],
+         &batch->nr_push_uniforms[st]);
+      JOBX(launch_gfx_compute)(batch, st,
+                               u_decomposed_prims_for_vertices(info->mode,
+                                                               draw->count),
+                               info->instance_count);
+      batch->compute_count++;
+   }
+
+   if (gs->gs.pre_cs && gs->gs.pre_cs->bin.gpu) {
+      ctx->prog[st] = gs->gs.pre_cs;
+      batch->rsd[st] = panfrost_emit_compute_shader_meta(batch, st);
+      batch->uniform_buffers[st] = panfrost_emit_const_buf(
+         batch, st, &batch->nr_uniform_buffers[st], &batch->push_uniforms[st],
+         &batch->nr_push_uniforms[st]);
+      JOBX(launch_gfx_compute)(batch, st, 1, 1);
+      batch->compute_count++;
+   }
+
+   if (!gs->gs.main_cs->bin.gpu) {
+      ctx->prog[st] = rast;
+      batch->rsd[st] = saved_rsd;
+      batch->uniform_buffers[st] = saved_ubo;
+      batch->push_uniforms[st] = saved_push;
+      batch->nr_push_uniforms[st] = saved_nr_push;
+      batch->nr_uniform_buffers[st] = saved_nr_ubos;
+      return;
+   }
 
    ctx->prog[st] = gs->gs.main_cs;
    batch->rsd[st] = panfrost_emit_compute_shader_meta(batch, st);
@@ -4392,9 +4566,14 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
    uint64_t gs_indices = 0;
    uint64_t tess_out_draws = 0;
    int tess_rb_slot = -1;
+   struct pipe_draw_start_count_bias gs_in_draw = *draw;
+   enum mesa_prim gs_in_mode = info->mode;
    if (gs && !gs_tess &&
-       !panfrost_prepare_gs(batch, info, draw, &gs_info, &gs_draw, &gs_indices))
+       !panfrost_prepare_gs(batch, info, draw, &gs_info, &gs_draw, &gs_indices,
+                            &gs_in_draw, &gs_in_mode))
       return;
+   struct pipe_draw_info gs_in_info = *info;
+   gs_in_info.mode = gs_in_mode;
    if (has_tes &&
        !panfrost_prepare_tess(batch, info, draw, &gs_info, &gs_draw,
                               &tess_out_draws, &tess_rb_slot))
@@ -4464,7 +4643,7 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
       batch->draw_count++;
       return;
    } else if (gs) {
-      panfrost_launch_gs_prerast(batch, info, draw);
+      panfrost_launch_gs_prerast(batch, &gs_in_info, &gs_in_draw);
 
       /* The rasterization draw: RAST over the index buffer MAIN wrote. */
       info = &gs_info;

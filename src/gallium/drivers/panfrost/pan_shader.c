@@ -1267,9 +1267,8 @@ panfrost_create_tess(struct pipe_context *pctx,
 }
 
 /* PATCH: lower a geometry shader CSO with libpoly (see the top of this file).
- * Returns the RAST program, which becomes so->nir; MAIN is compiled now, once:
- * it has no key. The count/pre programs only serve transform feedback from the
- * geometry shader, which is not wired up yet. */
+ * Returns the RAST program, which becomes so->nir; MAIN, COUNT and PRE are
+ * compiled now, once: they have no key. */
 static nir_shader *
 panfrost_create_gs(struct pipe_context *pctx,
                    struct panfrost_uncompiled_shader *so, nir_shader *nir)
@@ -1299,8 +1298,6 @@ panfrost_create_gs(struct pipe_context *pctx,
 
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    NIR_PASS(_, nir, poly_nir_lower_gs, &count, &rast, &pre, info);
-   ralloc_free(count);
-   ralloc_free(pre);
 
    /* RAST: the hardware vertex shader of the draw. libpoly built it after
     * this CSO was preprocessed, with variables of its own (the per-slot
@@ -1352,6 +1349,48 @@ panfrost_create_gs(struct pipe_context *pctx,
    so->gs.main = main;
    so->gs.main_cs = v;
    so->nir = rast;
+
+   /* PATCH: COUNT and PRE, libpoly's pre-GS programs (the primitive counters
+    * and, later, transform feedback from a geometry shader). COUNT is NULL for
+    * a static topology. Both are compute programs like MAIN: they need the
+    * compute stage before the compile, or the backend compiles them as the
+    * geometry stage with the vertex shader's sysvals and resource layout
+    * (s35: the COUNT job ran with prev_stage VERTEX, 2 UBOs, and wrote
+    * nothing). */
+   struct {
+      nir_shader *nir;
+      struct panfrost_uncompiled_shader **so_out;
+      struct panfrost_compiled_shader **cs_out;
+   } aux[2] = {
+      {count, &so->gs.count, &so->gs.count_cs},
+      {pre, &so->gs.pre, &so->gs.pre_cs},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(aux); i++) {
+      nir_shader *s = aux[i].nir;
+      if (!s)
+         continue;
+      NIR_PASS(_, s, poly_nir_lower_sysvals);
+      s->info.stage = MESA_SHADER_COMPUTE;
+      memset(&s->info.cs, 0, sizeof(s->info.cs));
+      s->info.workgroup_size[0] = 1;
+      s->info.workgroup_size[1] = 1;
+      s->info.workgroup_size[2] = 1;
+      s->info.workgroup_size_variable = false;
+      s->xfb_info = NULL;
+
+      struct panfrost_uncompiled_shader *u = panfrost_alloc_shader(s);
+      ralloc_steal(so, u);
+      ralloc_steal(u, s);
+      struct panfrost_compiled_shader *c = panfrost_alloc_variant(u);
+      memset(c, 0, sizeof(*c));
+      panfrost_shader_get(pctx->screen, &ctx->shaders, &ctx->descs, u,
+                          &ctx->base.debug, c, 0);
+      ralloc_free(s);
+      u->nir = NULL;
+      *aux[i].so_out = u;
+      *aux[i].cs_out = c;
+   }
+
    return rast;
 }
 
@@ -1555,6 +1594,21 @@ panfrost_delete_shader_state(struct pipe_context *pctx, void *so)
          panfrost_bo_unreference(so->linkage.bo);
       }
       simple_mtx_destroy(&cso->gs.main->lock);
+   }
+
+   for (unsigned i = 0; i < 2; i++) {
+      struct panfrost_uncompiled_shader *aux =
+         i == 0 ? cso->gs.count : cso->gs.pre;
+      if (!aux)
+         continue;
+      util_dynarray_foreach(&aux->variants, struct panfrost_compiled_shader,
+                            so) {
+         panfrost_bo_unreference(so->bin.bo);
+         panfrost_bo_unreference(so->state.bo);
+         panfrost_bo_unreference(so->linkage.bo);
+      }
+      simple_mtx_destroy(&aux->lock);
+      ralloc_free(aux);
    }
 
    if (cso->xfb) {

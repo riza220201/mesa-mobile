@@ -128,6 +128,12 @@ struct panfrost_streamout {
 #define PAN_TESS_RB_XFB_COUNT (PAN_TESS_RB_XFB + 60) /* its count */
 #define PAN_TESS_RB_OFFSETS   96 /* u32[4]: XFB byte offsets at the draw */
 
+/* PATCH: one geometry-shader draw's readback slot (ctx->gs_rb): the
+ * primitives-generated counters libpoly's pre-GS program bumps. */
+#define PAN_GS_RB_SLOTS     256
+#define PAN_GS_RB_SLOT_SIZE 64
+#define PAN_GS_RB_PRIMS     0  /* u32[POLY_MAX_VERTEX_STREAMS] */
+
 struct panfrost_context {
    /* Gallium context */
    struct pipe_context base;
@@ -273,6 +279,21 @@ struct panfrost_context {
          bool xfb;      /* advance the targets, count into tf_prims_generated */
       } slot[PAN_TESS_RB_SLOTS];
    } tess_rb;
+
+   /* PATCH: what a geometry-shader draw's pre-GS program bumped is only known
+    * on the GPU (libpoly's prims_generated_counter, written by poly_pre_gs).
+    * Like ctx->tess_rb: the draw keeps the counters in a slot of this
+    * CPU-visible buffer, panfrost_gs_resolve() reads them back, and
+    * panfrost_gs_rb_alloc() hands out the slot (slot gpu address) so the
+    * geometry parameters point at it. */
+   struct {
+      struct panfrost_bo *bo;
+      unsigned num_slots;
+      unsigned prim_queries; /* PRIMITIVES_GENERATED/EMITTED queries running */
+      struct {
+         bool queries;  /* count into prims_generated */
+      } slot[PAN_GS_RB_SLOTS];
+   } gs_rb;
 
    /* PATCH: an overrunning transform-feedback capture was truncated to whole
     * primitives (panfrost_xfb_capture_clamp). */
@@ -541,6 +562,10 @@ struct panfrost_uncompiled_shader {
       bool is_rast;
       struct panfrost_uncompiled_shader *main;
       struct panfrost_compiled_shader *main_cs;
+      /* PATCH: libpoly's COUNT (per input primitive) and PRE (once) programs
+       * that populates the primitives-generated counters. Compiled like MAIN. */
+      struct panfrost_uncompiled_shader *count, *pre;
+      struct panfrost_compiled_shader *count_cs, *pre_cs;
       /* struct poly_gs_info, opaque here (poly_nir.h needs nir.h). */
       void *info;
       unsigned invocations;
@@ -682,6 +707,11 @@ void panfrost_tess_resolve(struct panfrost_context *ctx);
 int panfrost_tess_rb_alloc(struct panfrost_context *ctx,
                            struct panfrost_batch *batch, uint8_t vpp,
                            bool queries, bool xfb);
+
+/* PATCH: geometry-shader primitive-counter readback (ctx->gs_rb). */
+void panfrost_gs_resolve(struct panfrost_context *ctx);
+bool panfrost_gs_rb_alloc(struct panfrost_context *ctx,
+                          struct panfrost_batch *batch, uint64_t *out_addr);
 
 /* PATCH: how many captured vertices fit the bound transform-feedback streams,
  * rounded down to whole output primitives. GL requires that a primitive which

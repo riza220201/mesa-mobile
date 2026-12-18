@@ -55,15 +55,20 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
   shader a compute job with one workgroup per patch, after which the tessellator
   runs as GPU kernels and the tessellation evaluation shader is shaded as the
   draw's hardware vertex shader over the index buffer the tessellator wrote.
-  **Both stages draw.** Geometry: 12 pixel-checked cases (static and dynamic
+  **Both stages draw.** Geometry: 13 pixel-checked cases (static and dynamic
   output topologies, VBO attributes, indexing, instancing, divisor-1
-  attributes, invocations, line strips, mediump varyings, layered output) all
-  match. Tessellation: the 1,044-case dEQP GLES 3.1 tessellation suite is
-  **1,032 pass / 8 fail / 4 skip**, against the r54p1 blob's 832 / 0 / 212 on
-  the same cases, and the eight failures are geometry-shader features, not
-  tessellation. The whole dEQP `geometry_shading` group is **204 pass / 3 fail
-  / 0 skip** (it was 188 / 23 / 22), and the three left are the two primitive
-  counters with a geometry shader and a primitive restart in front of one.
+  attributes, invocations, line strips, mediump varyings, layered output,
+  primitive counters) all match. Tessellation: the 1,044-case dEQP GLES 3.1
+  tessellation suite is **1,032 pass / 8 fail / 4 skip**, against the r54p1
+  blob's 832 / 0 / 212 on the same cases, and the eight failures are
+  geometry-shader features, not tessellation. The whole dEQP `geometry_shading`
+  group is **206 pass / 0 fail / 1 skip**; the remaining failures across the
+  full ES 3.2 mustpass are seven tessellation-plus-geometry transform-feedback
+  cases (XFB from a geometry shader) and one GLSL-linker input-resource case.
+  With a geometry shader the primitive counters are counted on the GPU by the
+  emulation's pre-pass and a primitive restart before one is unrolled into a
+  decomposed index list (one primitive stream, so `gl_PrimitiveIDIn` keeps
+  counting), both of which the dEQP cases check.
   Transform feedback through a vertex shader survives an overrunning capture:
   the capture is truncated to whole output primitives (a primitive that does
   not fit entirely is not written at all, as the GL overflow rule requires),
@@ -75,9 +80,9 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
   the frame descriptor. With the knob off the driver advertises ES 3.1 and the
   AOSP mustpass is at the baseline; with it on it reports ES 3.2 and GLSL ES
   3.20 plus both stage extensions.
-- Known holes: ES-3.2-only titles (above), the primitive counters and
-  transform feedback that go with a geometry shader, one D3D translation-layer
-  title, and real MSRTT anti-aliasing resolve.
+- Known holes: ES-3.2-only titles (above), transform feedback from a geometry
+  shader, one D3D translation-layer title, and real MSRTT anti-aliasing
+  resolve.
 
 ## What is patched
 
@@ -181,6 +186,15 @@ On top of Mesa 27.0.0-devel (the tree in this repository):
   linker left it empty: the mask is only filled for explicit
   `EmitStreamVertex` calls, but the geometry shader's per-stream side effects
   are keyed on it, so a plain `EmitVertex()` shader silently had none.
+- **Geometry-shader primitive counters and primitive restart**: the emulation's
+  count and pre-pass programs run between the software vertex shader and the
+  geometry pass with the geometry stage's resources, compiled as compute
+  programs, and their primitive counters are read back through a CPU-visible
+  ring, so `GL_PRIMITIVES_GENERATED` with a geometry shader reports the
+  emitted primitives. An indexed primitive with a restart before a geometry
+  shader is rewritten on the CPU into a decomposed index list without
+  restarts, keeping one primitive stream across the segments so
+  `gl_PrimitiveIDIn` keeps counting (a line loop's segments are line strips).
 - **Fixes**: narrow ASTC decode on v9, PUBG's MSRTT anti-aliasing hang (with a
   driconf entry), plus the usual `PAN_MESA_DEBUG` / `debug.mesa.*` knobs.
 
