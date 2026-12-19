@@ -770,9 +770,6 @@ panfrost_begin_query(struct pipe_context *pipe, struct pipe_query *q)
        * shaders.. */
 
    case PIPE_QUERY_PRIMITIVES_GENERATED:
-      /* PATCH: an XFB capture that did not fit the buffers is truncated, and
-       * the GL query counts what was written. */
-      ctx->tf_overflowed = false;
       panfrost_tess_resolve(ctx); /* PATCH */
       panfrost_gs_resolve(ctx);   /* PATCH */
       ctx->tess_rb.prim_queries++;
@@ -780,9 +777,8 @@ panfrost_begin_query(struct pipe_context *pipe, struct pipe_query *q)
       query->start = ctx->prims_generated;
       break;
    case PIPE_QUERY_PRIMITIVES_EMITTED:
-      /* PATCH: the truncated primitive is reported as written. */
-      ctx->tf_overflowed = false;
       panfrost_tess_resolve(ctx); /* PATCH */
+      panfrost_gs_resolve(ctx);   /* PATCH */
       ctx->tess_rb.prim_queries++;
       query->start = ctx->tf_prims_generated;
       break;
@@ -833,17 +829,13 @@ panfrost_end_query(struct pipe_context *pipe, struct pipe_query *q)
       if (ctx->gs_rb.prim_queries)
          ctx->gs_rb.prim_queries--;
       query->end = ctx->prims_generated;
-      /* See begin_query: the truncated primitive is reported as written. */
-      if (ctx->tf_overflowed)
-         query->end += 1;
       break;
    case PIPE_QUERY_PRIMITIVES_EMITTED:
       panfrost_tess_resolve(ctx); /* PATCH */
+      panfrost_gs_resolve(ctx);   /* PATCH */
       if (ctx->tess_rb.prim_queries)
          ctx->tess_rb.prim_queries--;
       query->end = ctx->tf_prims_generated;
-      if (ctx->tf_overflowed)
-         query->end += 1;
       break;
    case PAN_QUERY_DRAW_CALLS:
       query->end = ctx->draw_calls;
@@ -1030,8 +1022,8 @@ panfrost_tess_rb_alloc(struct panfrost_context *ctx,
          return -1;
    }
 
-   /* Full: the slots in use belong to batches already queued, not to this
-    * one, so resolving them here would flush the batch being built. */
+   /* Never full: panfrost_draw_vbo makes room, because resolving the slots
+    * here would flush the batch being built. */
    if (ctx->tess_rb.num_slots >= PAN_TESS_RB_SLOTS)
       return -1;
 
@@ -1091,7 +1083,7 @@ panfrost_tess_resolve(struct panfrost_context *ctx)
 bool
 panfrost_gs_rb_alloc(struct panfrost_context *ctx,
                      struct panfrost_batch *batch, bool queries, bool xfb,
-                     uint8_t vpp,
+                     const struct pipe_stream_output_info *so, uint8_t vpp,
                      uint64_t *out_addr)
 {
    struct panfrost_device *dev = pan_device(ctx->base.screen);
@@ -1109,8 +1101,8 @@ panfrost_gs_rb_alloc(struct panfrost_context *ctx,
          return false;
    }
 
-   /* Full: the slots in use belong to batches already queued, not to this
-    * one, so resolving them here would flush the batch being built. */
+   /* Never full: panfrost_draw_vbo makes room, because resolving the slots
+    * here would flush the batch being built. */
    if (ctx->gs_rb.num_slots >= PAN_GS_RB_SLOTS)
       return false;
 
@@ -1118,6 +1110,19 @@ panfrost_gs_rb_alloc(struct panfrost_context *ctx,
    ctx->gs_rb.slot[i].queries = queries;
    ctx->gs_rb.slot[i].xfb = xfb;
    ctx->gs_rb.slot[i].vpp = vpp;
+   ctx->gs_rb.slot[i].buffers = 0;
+   for (unsigned t = 0; xfb && t < PIPE_MAX_SO_BUFFERS; t++) {
+      if (!so->stride[t])
+         continue;
+      ctx->gs_rb.slot[i].buffers |= BITFIELD_BIT(t);
+      ctx->gs_rb.slot[i].stream[t] = 0;
+      for (unsigned o = 0; o < so->num_outputs; o++) {
+         if (so->output[o].output_buffer == t) {
+            ctx->gs_rb.slot[i].stream[t] = so->output[o].stream;
+            break;
+         }
+      }
+   }
    memset((uint8_t *)ctx->gs_rb.bo->ptr.cpu + i * PAN_GS_RB_SLOT_SIZE, 0,
           PAN_GS_RB_SLOT_SIZE);
    panfrost_batch_write_bo(batch, ctx->gs_rb.bo);
@@ -1126,8 +1131,10 @@ panfrost_gs_rb_alloc(struct panfrost_context *ctx,
 }
 
 /* PATCH: fold the GPU-side results of the pending geometry-shader draws into
- * the CPU state (prims_generated). Flushes and waits, like
- * panfrost_tess_resolve, so it is only called around primitive queries. */
+ * the CPU state: stream-output target offsets, prims_generated and
+ * tf_prims_generated. Flushes and waits, so like panfrost_tess_resolve it is
+ * only called where those values are consumed: before a draw that writes
+ * transform feedback, before a target change, and around primitive queries. */
 void
 panfrost_gs_resolve(struct panfrost_context *ctx)
 {
@@ -1150,44 +1157,25 @@ panfrost_gs_resolve(struct panfrost_context *ctx)
             ctx->prims_generated += prims[s];
       }
 
-      /* PATCH: the transform-feedback capture of a geometry shader. PRE
-       * clamped each stream's primitives to what fits the bound buffer and
-       * wrote the captured primitive counts and overflow flags into the slot;
-       * the captured vertices are primitives * vertices-per-output-primitive.
-       * PRIMITIVES_WRITTEN counts primitives, the target offsets count
-       * vertices. Every buffer of a stream receives that stream's primitives. */
+      /* The transform-feedback capture. PRE clamped each stream's primitives
+       * to what fits the bound buffers and wrote the counts into the slot. A
+       * target's offset is in vertices; every buffer of a stream receives that
+       * stream's primitives. */
       if (ctx->gs_rb.slot[i].xfb) {
-         const uint32_t *xfbs =
+         const uint32_t *captured =
             (const uint32_t *)(slot + PAN_GS_RB_XFB_PRIMS);
-         const uint32_t *overflow =
-            (const uint32_t *)(slot + PAN_GS_RB_OVERFLOW);
-         const uint32_t vpp = MAX2(ctx->gs_rb.slot[i].vpp, 1);
-         for (unsigned s = 0; s < 4; s++) {
-            ctx->tf_prims_generated += xfbs[s];
-            if (overflow[s])
-               ctx->tf_overflowed = true;
-         }
 
-         /* The GS's own pipe_stream_output_info: stride in words, stream of
-          * each output buffer. */
-         const struct panfrost_uncompiled_shader *gs =
-            ctx->uncompiled[MESA_SHADER_GEOMETRY];
-         const struct pipe_stream_output_info *so =
-            gs ? &gs->stream_output : NULL;
-         if (so) {
-            for (unsigned t = 0; t < ctx->streamout.num_targets; ++t) {
-               if (!ctx->streamout.targets[t] || !so->stride[t])
-                  continue;
-               unsigned stream = 0;
-               for (unsigned o = 0; o < so->num_outputs; o++) {
-                  if (so->output[o].output_buffer == t) {
-                     stream = so->output[o].stream;
-                     break;
-                  }
-               }
-               pan_so_target(ctx->streamout.targets[t])->offset +=
-                  xfbs[stream] * vpp;
-            }
+         for (unsigned s = 0; s < 4; s++)
+            ctx->tf_prims_generated += captured[s];
+
+         for (unsigned t = 0; t < ctx->streamout.num_targets; ++t) {
+            if (!ctx->streamout.targets[t] ||
+                !(ctx->gs_rb.slot[i].buffers & BITFIELD_BIT(t)))
+               continue;
+
+            pan_so_target(ctx->streamout.targets[t])->offset +=
+               captured[ctx->gs_rb.slot[i].stream[t]] *
+               ctx->gs_rb.slot[i].vpp;
          }
          ctx->dirty |= PAN_DIRTY_SO;
       }
@@ -1198,14 +1186,13 @@ panfrost_gs_resolve(struct panfrost_context *ctx)
 
 /* PATCH: an overrunning capture is truncated: the room left in each bound
  * stream divided by its vertex stride, rounded down to the output primitive's
- * vertex count. The capture job writes (instance * num_vertices + vertex) *
- * stride, so the count has to cover every instance of the draw, and a
- * primitive that does not fit entirely is not written (GL 4.6 §11.1.1: the
- * primitive is not captured at all). */
+ * vertex count. count covers every instance of the draw, and a primitive that
+ * does not fit entirely is not written (GL 4.6 §11.1.1: the primitive is not
+ * captured at all). */
 unsigned
 panfrost_xfb_capture_clamp(struct panfrost_context *ctx,
                            const struct pipe_stream_output_info *so,
-                           unsigned count, unsigned vpp)
+                           uint64_t count, unsigned vpp)
 {
    uint64_t most = count;
 
@@ -1237,8 +1224,12 @@ panfrost_set_stream_output_targets(struct pipe_context *pctx,
    struct panfrost_context *ctx = pan_context(pctx);
    struct panfrost_streamout *so = &ctx->streamout;
 
-   /* PATCH: pending tessellated draws advance the targets bound now. */
-   panfrost_tess_resolve(ctx);
+   /* PATCH: pending tessellated and geometry-shader draws advance the targets
+    * bound now. */
+   if (so->num_targets) {
+      panfrost_tess_resolve(ctx);
+      panfrost_gs_resolve(ctx);
+   }
 
    assert(num_targets <= ARRAY_SIZE(so->targets));
 

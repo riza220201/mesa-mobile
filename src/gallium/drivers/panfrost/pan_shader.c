@@ -466,6 +466,86 @@ panfrost_tes_xfb_raw_id(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* PATCH: the vertex shader's transform feedback variant on v9
+ * (panfrost_launch_xfb). Invocation (x, y) captures vertex x of instance y.
+ * The draw describes the capture in a struct panfrost_xfb_draw that the POLY
+ * sysval's first pointer names (a vertex shader that captures is not in front
+ * of a geometry or tessellation shader, so nothing else uses it):
+ *
+ *  - vertex_list: the vertex each x shades, for the draws whose captured
+ *    vertices are not 0..n-1 in order (strips, fans, loops, adjacency, indexed
+ *    draws: ES 3.2 captures the assembled primitives). 0 = x itself.
+ *  - max_vertices: the captured vertices that fit the bound buffers, counted
+ *    over every instance. A store past it goes to the memory sink. */
+static nir_def *
+panfrost_xfb_vertex(nir_builder *b)
+{
+   nir_def *x = nir_load_raw_vertex_id(b);
+   nir_def *p = nir_load_vertex_param_buffer_poly(b);
+   nir_def *list = nir_load_global_constant(
+      b, 1, 64,
+      nir_iadd_imm(b, p, offsetof(struct panfrost_xfb_draw, vertex_list)),
+      .align_mul = 8);
+   nir_def *none = nir_ieq_imm(b, list, 0);
+
+   /* Without a list the load is harmless (the parameters themselves). */
+   nir_def *addr = nir_bcsel(
+      b, none, p, nir_iadd(b, list, nir_u2u64(b, nir_imul_imm(b, x, 4))));
+   nir_def *v = nir_load_global_constant(b, 1, 32, addr, .align_mul = 4);
+   return nir_bcsel(b, none, x, v);
+}
+
+/* Before nir_lower_xfb_to_stores, whose raw vertex id is the output index. */
+static bool
+panfrost_xfb_vertex_id(nir_builder *b, nir_intrinsic_instr *intr,
+                       UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_vertex_id)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_iadd(b, panfrost_xfb_vertex(b),
+                                        nir_load_raw_vertex_offset(b)));
+   return true;
+}
+
+/* Right after it: every store_global is a capture (the shader's own buffer
+ * stores are not lowered yet). */
+static bool
+panfrost_xfb_bound_store(nir_builder *b, nir_intrinsic_instr *intr,
+                         UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_global)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *index = nir_iadd(
+      b, nir_imul(b, nir_load_instance_id(b), nir_load_num_vertices(b)),
+      nir_load_raw_vertex_id(b));
+   nir_def *max = nir_load_global_constant(
+      b, 1, 32,
+      nir_iadd_imm(b, nir_load_vertex_param_buffer_poly(b),
+                   offsetof(struct panfrost_xfb_draw, max_vertices)),
+      .align_mul = 4);
+   nir_src_rewrite(&intr->src[1],
+                   nir_bcsel(b, nir_ult(b, index, max), intr->src[1].ssa,
+                             nir_imm_int64(b, PAN_SHADER_OOB_ADDRESS)));
+   return true;
+}
+
+/* After pan_nir_lower_vs_inputs: the attributes of the listed vertex. */
+static bool
+panfrost_xfb_vs_input(nir_builder *b, nir_intrinsic_instr *intr,
+                      UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_attr_pan)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[0], panfrost_xfb_vertex(b));
+   return true;
+}
+
 /* A load_vertex_id_zero_base already in the vertex shader keeps its draw
  * semantics: the index the software fetch reads, without the first vertex. */
 static bool
@@ -656,6 +736,10 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
       if (s->info.has_transform_feedback_varyings && s->info.vs.tes_poly) {
          NIR_PASS(_, s, nir_shader_intrinsics_pass, panfrost_tes_xfb_raw_id,
                   nir_metadata_control_flow, NULL);
+      } else if (s->info.has_transform_feedback_varyings && dev->arch == 9) {
+         /* PATCH: see panfrost_xfb_vertex */
+         NIR_PASS(_, s, nir_shader_intrinsics_pass, panfrost_xfb_vertex_id,
+                  nir_metadata_control_flow, NULL);
       }
 
       if (s->info.has_transform_feedback_varyings) {
@@ -666,6 +750,11 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
          NIR_PASS(_, s, nir_opt_constant_folding);
          NIR_PASS(_, s, nir_io_add_intrinsic_xfb_info);
          NIR_PASS(_, s, nir_lower_xfb_to_stores, &xfb_options);
+
+         if (!s->info.vs.tes_poly && dev->arch == 9) {
+            NIR_PASS(_, s, nir_shader_intrinsics_pass,
+                     panfrost_xfb_bound_store, nir_metadata_control_flow, NULL);
+         }
       }
    }
 
@@ -709,6 +798,16 @@ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
 
    /* Lower resource indices */
    NIR_PASS(_, s, panfrost_nir_lower_res_indices, dev->arch);
+
+   /* PATCH: the transform feedback variant fetches the attributes of the
+    * vertex the draw lists (panfrost_xfb_vertex). Their bases are attribute
+    * table handles by now, what pan_nir_lower_vs_inputs expects. */
+   if (dev->arch == 9 && s->info.stage == MESA_SHADER_VERTEX &&
+       s->info.has_transform_feedback_varyings && !s->info.vs.tes_poly) {
+      NIR_PASS(_, s, pan_nir_lower_vs_inputs);
+      NIR_PASS(_, s, nir_shader_intrinsics_pass, panfrost_xfb_vs_input,
+               nir_metadata_control_flow, NULL);
+   }
 
    /* PATCH: libpoly geometry shaders. The vertex shader in front of one runs
     * as compute (after the resource indices: its attribute bases are vertex
@@ -1572,6 +1671,8 @@ panfrost_create_shader_state(struct pipe_context *pctx,
    so->stream_output = cso->stream_output;
    so->nir = nir;
 
+   so->writes_memory = nir->info.writes_memory;
+
    /* PLS lowering is not taken care of by glsl_to_nir(), so do it here. */
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        nir->info.fs.accesses_pixel_local_storage) {
@@ -1754,9 +1855,10 @@ panfrost_delete_shader_state(struct pipe_context *pctx, void *so)
       simple_mtx_destroy(&cso->gs.main->lock);
    }
 
-   for (unsigned i = 0; i < 2; i++) {
-      struct panfrost_uncompiled_shader *aux =
-         i == 0 ? cso->gs.count : cso->gs.pre;
+   struct panfrost_uncompiled_shader *gs_aux[] = {
+      cso->gs.count, cso->gs.pre, cso->gs.xfb};
+   for (unsigned i = 0; i < ARRAY_SIZE(gs_aux); i++) {
+      struct panfrost_uncompiled_shader *aux = gs_aux[i];
       if (!aux)
          continue;
       util_dynarray_foreach(&aux->variants, struct panfrost_compiled_shader,

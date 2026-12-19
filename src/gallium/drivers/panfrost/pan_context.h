@@ -135,7 +135,14 @@ struct panfrost_streamout {
 #define PAN_GS_RB_SLOT_SIZE 128
 #define PAN_GS_RB_PRIMS      0  /* u32[POLY_MAX_VERTEX_STREAMS]: generated */
 #define PAN_GS_RB_XFB_PRIMS  16 /* u32[POLY_MAX_VERTEX_STREAMS]: captured */
-#define PAN_GS_RB_OVERFLOW   32 /* u32[POLY_MAX_VERTEX_STREAMS]: clamped */
+
+/* PATCH: one draw of a vertex shader's transform feedback variant on v9, read
+ * by the shader (panfrost_xfb_vertex in pan_shader.c). */
+struct panfrost_xfb_draw {
+   uint64_t vertex_list;  /* u32 per captured vertex, or 0: vertex x is x */
+   uint32_t max_vertices; /* what fits the buffers, over all instances */
+   uint32_t pad;
+};
 
 struct panfrost_context {
    /* Gallium context */
@@ -297,12 +304,12 @@ struct panfrost_context {
          bool queries;  /* count into prims_generated */
          bool xfb;      /* advance the targets, count into tf_prims_generated */
          uint8_t vpp;   /* vertices per geometry-shader output primitive */
+         /* The geometry shader's stream of each buffer it writes (the mask).
+          * Kept per draw: another shader can be bound by the readback. */
+         uint8_t buffers;
+         uint8_t stream[PIPE_MAX_SO_BUFFERS];
       } slot[PAN_GS_RB_SLOTS];
    } gs_rb;
-
-   /* PATCH: an overrunning transform-feedback capture was truncated to whole
-    * primitives (panfrost_xfb_capture_clamp). */
-   bool tf_overflowed;
 
    struct pipe_blend_color blend_color;
    struct panfrost_zsa_state *depth_stencil;
@@ -602,6 +609,10 @@ struct panfrost_uncompiled_shader {
       unsigned output_stride;
    } tess;
 
+   /* PATCH: the API shader stores to buffers or images (recorded before the
+    * lowering of the emulated stages adds stores of its own). */
+   bool writes_memory;
+
    /* If gl_FragColor was lowered, we need to optimize the stores later */
    bool fragcolor_lowered;
 };
@@ -722,15 +733,15 @@ int panfrost_tess_rb_alloc(struct panfrost_context *ctx,
 void panfrost_gs_resolve(struct panfrost_context *ctx);
 bool panfrost_gs_rb_alloc(struct panfrost_context *ctx,
                           struct panfrost_batch *batch, bool queries, bool xfb,
-                          uint8_t vpp,
-                          uint64_t *out_addr);
+                          const struct pipe_stream_output_info *so,
+                          uint8_t vpp, uint64_t *out_addr);
 
-/* PATCH: how many captured vertices fit the bound transform-feedback streams,
- * rounded down to whole output primitives. GL requires that a primitive which
- * does not fit entirely is not written at all. */
+/* PATCH: how many of a draw's captured vertices (every instance) fit the bound
+ * transform-feedback streams, rounded down to whole output primitives. GL
+ * requires that a primitive which does not fit entirely is not written. */
 unsigned panfrost_xfb_capture_clamp(struct panfrost_context *ctx,
                                     const struct pipe_stream_output_info *so,
-                                    unsigned count, unsigned vpp);
+                                    uint64_t count, unsigned vpp);
 
 void panfrost_update_shader_variant(struct panfrost_context *ctx,
                                     mesa_shader_stage type);
