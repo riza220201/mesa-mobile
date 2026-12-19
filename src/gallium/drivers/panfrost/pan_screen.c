@@ -46,9 +46,11 @@
 
 #define DEFAULT_MAX_AFBC_PACKING_RATIO 90
 
-/* PATCH: geometry shaders through libpoly (pan_shader.c). Off by default until
- * the dEQP geometry_shading group passes; see the shader-cap switch below. */
-DEBUG_GET_ONCE_BOOL_OPTION(pan_gl_emulated_stages, "PAN_GL_EMULATED_STAGES", false)
+/* PATCH: geometry shaders through libpoly (pan_shader.c). On by default: dEQP
+ * geometry_shading and the full mustpass pass with ES 3.2 advertised. Set
+ * PAN_GL_EMULATED_STAGES=0 (debug.mesa.pan.gl.emulated.stages=0 on Android) to
+ * keep the driver at ES 3.1. */
+DEBUG_GET_ONCE_BOOL_OPTION(pan_gl_emulated_stages, "PAN_GL_EMULATED_STAGES", true)
 
 #if DETECT_OS_ANDROID
 /* PAN_ANDROID_BCN=1 (debug.mesa.pan.android.bcn=1) re-enables the desktop
@@ -607,9 +609,9 @@ panfrost_init_shader_caps(struct panfrost_screen *screen)
           * vertex shader (pan_shader.c, panfrost_launch_gs_prerast). Valhall
           * JM only.
           *
-          * 🔴 This cap is what makes st_extensions.c set OES_geometry_shader.
-          * Kept behind PAN_GL_EMULATED_STAGES until dEQP's geometry_shading
-          * group passes: a stage that cannot run must not be advertised. */
+         * 🔴 This cap is what makes st_extensions.c set OES_geometry_shader.
+         * On by default (conformance verified); PAN_GL_EMULATED_STAGES=0 keeps
+         * the driver at ES 3.1. */
          if (dev->arch != 9 || !debug_get_option_pan_gl_emulated_stages())
             continue;
          break;
