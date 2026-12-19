@@ -11,9 +11,11 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
 
 ## Status
 
-- GLES 3.1 and Vulkan 1.4 (PanVK over kbase) on a Mali-G57 MC2, both 64- and
+- GLES 3.2 and Vulkan 1.4 (PanVK over kbase) on a Mali-G57 MC2, both 64- and
   32-bit ABIs.
-- AOSP GLES mustpass: **92,150 pass, 0 fail**, 8 warn (7,577 skipped).
+- AOSP GLES mustpass: **99,108 pass, 0 fail**, 10 warn (617 skipped) with
+  ES 3.2 reported; **92,149 pass, 0 fail**, 7,577 skipped with the emulated
+  stages off (`PAN_GL_EMULATED_STAGES=0`).
 - Unity games run (Mobile Legends, PUBG Mobile), the launcher and the system UI
   render on it every day.
 - **It is not faster than the blob everywhere.** On a 181-shader Unity corpus it
@@ -38,51 +40,42 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
   variants this driver now handles). ASTC 392/444, the depth/stencil MSAA copy
   group 352/1,028 and the multisample storage group 2,706/7,858 all pass with 0
   failures.
-- **The advertised GL version is `OpenGL ES 3.1`, and that is deliberate.** ES
-  3.2 is only claimed when every extension the spec requires is present, and the
-  geometry and tessellation stages, which are what `GL_OES_geometry_shader` and
-  `GL_OES_tessellation_shader` hang off, stay behind an off-by-default knob
-  (`PAN_GL_EMULATED_STAGES`) until their remaining features are in and the
-  choice of when to claim the version is made. The blob claims 3.2
-  because it has those stages in hardware. Titles that hard-gate on `ES 3.2+`
-  therefore refuse to start here even where their rendering would work; the
-  version override (`debug.mesa.gles.version.override=3.2`) gets past such a
-  gate and is a diagnostic, not a supported configuration.
-- **ES 3.2 is in progress, and the honest route is a compute emulation.** This
-  GPU has no geometry or tessellation job, so both stages are expressed the way
-  PanVK does it, through the shared libpoly lowering: a geometry shader becomes
-  a compute job between the vertex and tiler jobs, and a tessellation control
-  shader a compute job with one workgroup per patch, after which the tessellator
-  runs as GPU kernels and the tessellation evaluation shader is shaded as the
-  draw's hardware vertex shader over the index buffer the tessellator wrote.
-  **Both stages draw.** Geometry: 13 pixel-checked cases (static and dynamic
-  output topologies, VBO attributes, indexing, instancing, divisor-1
-  attributes, invocations, line strips, mediump varyings, layered output,
-  primitive counters) all match. Tessellation: the 1,044-case dEQP GLES 3.1
-  tessellation suite is **1,032 pass / 8 fail / 4 skip**, against the r54p1
-  blob's 832 / 0 / 212 on the same cases, and the eight failures are
-  geometry-shader features, not tessellation. The whole dEQP `geometry_shading`
-  group is **206 pass / 0 fail / 1 skip**; the remaining failures across the
-  full ES 3.2 mustpass are seven tessellation-plus-geometry transform-feedback
-  cases (XFB from a geometry shader) and one GLSL-linker input-resource case.
-  With a geometry shader the primitive counters are counted on the GPU by the
-  emulation's pre-pass and a primitive restart before one is unrolled into a
-  decomposed index list (one primitive stream, so `gl_PrimitiveIDIn` keeps
-  counting), both of which the dEQP cases check.
-  Transform feedback through a vertex shader survives an overrunning capture:
-  the capture is truncated to whole output primitives (a primitive that does
-  not fit entirely is not written at all, as the GL overflow rule requires),
-  the CPU's capture offsets truncate the same way, and the primitive counters
-  report the truncated count, which is what the dEQP overflow cases check.
-  Layered rendering works through the
+- **OpenGL ES 3.2 is the default.** The driver reports `OpenGL ES 3.2` and
+  `GLSL ES 3.20` with `GL_OES_geometry_shader`, `GL_OES_tessellation_shader`
+  and `GL_OES_texture_cube_map_array`, and the full AOSP GLES mustpass with it
+  on is **99,108 pass, 0 fail**, 10 warn (617 skipped). Setting
+  `PAN_GL_EMULATED_STAGES=0` (`debug.mesa.pan.gl.emulated.stages=0` on Android)
+  keeps the driver at ES 3.1 and the baseline mustpass (92,149 pass, 0 fail,
+  7,577 skipped). ES-3.2-only titles start: *Monster Hunter Outlanders* opens,
+  renders its notices and downloads assets on the honest 3.2 (it shows its
+  "only supports ES 3.2+" refusal when the stages are off); Mobile Legends,
+  PUBG Mobile, Minecraft, Uma Musume and Bully run with the stages on, no GPU
+  fault or hang in any of them.
+- **Both stages are a compute emulation.** This GPU has no geometry or
+  tessellation job, so both are expressed the way PanVK does it, through the
+  shared libpoly lowering: a geometry shader becomes a compute job between the
+  vertex and tiler jobs, and a tessellation control shader a compute job with
+  one workgroup per patch, after which the tessellator runs as GPU kernels and
+  the evaluation shader is shaded as the draw's hardware vertex shader over the
+  index buffer the tessellator wrote. The 1,044-case dEQP GLES 3.1 tessellation
+  suite is **1,040 pass / 4 skip / 0 fail** (the r54p1 blob passes
+  832 / 0 / 212 on the same cases) and the whole dEQP `geometry_shading` group
+  is **206 pass / 0 fail / 1 skip**. A 243-scenario transform-feedback and
+  primitive-query probe diffed against the r54p1 blob matches it in every
+  scenario for vertex, tessellation, geometry and tessellation-plus-geometry
+  draws: captures and queries obey rasterizer discard and empty scissors,
+  several captures in one feedback block, instanced draws, overflow truncation
+  to whole primitives, pause/resume, primitive restart, indexed strips, fans
+  and loops; adjacency draws without a geometry shader are drawn as a list
+  instead of faulting the tiler. With a geometry shader the primitive counters
+  are counted on the GPU by the emulation's pre-pass and a primitive restart
+  before one is unrolled into a decomposed index list (one primitive stream, so
+  `gl_PrimitiveIDIn` keeps counting). Layered rendering works through the
   tiler's per-layer primitive lists: one draw, one frame descriptor and one
   fragment job per layer, with a fragment shader's `gl_Layer` read back from
-  the frame descriptor. With the knob off the driver advertises ES 3.1 and the
-  AOSP mustpass is at the baseline; with it on it reports ES 3.2 and GLSL ES
-  3.20 plus both stage extensions.
-- Known holes: ES-3.2-only titles (above), transform feedback from a geometry
-  shader, one D3D translation-layer title, and real MSRTT anti-aliasing
-  resolve.
+  the frame descriptor.
+- Known holes: geometry-shader SSBO/image access (capped to 0), one D3D
+  translation-layer title, and real MSRTT anti-aliasing resolve.
 
 ## What is patched
 
@@ -174,6 +167,21 @@ On top of Mesa 27.0.0-devel (the tree in this repository):
   reads the frame descriptor's frame argument, which is the layer its fragment
   job writes. Valhall only; the older generations have no layer count in the
   tiler context.
+- **Transform feedback from a geometry shader**: the capture is a compute copy
+  of the RAST program (the hardware RAST must not capture: IDVS runs it twice
+  per vertex and a culled or discarded draw still ran it), one invocation per
+  entry of the rasterization draw's index buffer with the draw's vertex and
+  instance ids replaced, and the geometry stage's resources, prefix sum,
+  pre-GS program and capture run in PanVK's `launch_gs_v9` order. Captured
+  per-stream counts and overflow words come back through a CPU-visible ring and
+  advance the stream-output offsets.
+- **Transform feedback and primitive queries in every draw mode**: the vertex
+  shader's capture bounds every store and takes an explicit vertex list for
+  strips, fans, loops and indexed draws; instances are counted; an overrunning
+  capture is truncated to whole primitives with the counters reporting the
+  truncated count; captures and queries still run under rasterizer discard or
+  an empty scissor (only the draw is skipped); a line loop cut by a restart
+  closes its segment as the blob does.
 - **Transform-feedback overflow**: the capture compute job writes
   `(instance * num_vertices + vertex) * stride`, so a stream smaller than the
   draw was written past its end and the last primitive landed half in the
@@ -195,8 +203,13 @@ On top of Mesa 27.0.0-devel (the tree in this repository):
   shader is rewritten on the CPU into a decomposed index list without
   restarts, keeping one primitive stream across the segments so
   `gl_PrimitiveIDIn` keeps counting (a line loop's segments are line strips).
+- **GLSL linker**: a tessellation control shader with `layout(vertices = 1)`
+  keeps `gl_InvocationID` in `GL_PROGRAM_INPUT` (the per-vertex index folds to
+  0, so the variable was removed as dead before the resource list was built).
 - **Fixes**: narrow ASTC decode on v9, PUBG's MSRTT anti-aliasing hang (with a
   driconf entry), plus the usual `PAN_MESA_DEBUG` / `debug.mesa.*` knobs.
+  `PAN_GL_EMULATED_STAGES=0` (Android: `debug.mesa.pan.gl.emulated.stages=0`)
+  turns the emulated stages off and reports ES 3.1.
 
 ## Build
 
