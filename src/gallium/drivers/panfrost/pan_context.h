@@ -129,10 +129,13 @@ struct panfrost_streamout {
 #define PAN_TESS_RB_OFFSETS   96 /* u32[4]: XFB byte offsets at the draw */
 
 /* PATCH: one geometry-shader draw's readback slot (ctx->gs_rb): the
- * primitives-generated counters libpoly's pre-GS program bumps. */
+ * primitives-generated counters and the XFB capture counts libpoly's pre-GS
+ * program writes. */
 #define PAN_GS_RB_SLOTS     256
-#define PAN_GS_RB_SLOT_SIZE 64
-#define PAN_GS_RB_PRIMS     0  /* u32[POLY_MAX_VERTEX_STREAMS] */
+#define PAN_GS_RB_SLOT_SIZE 128
+#define PAN_GS_RB_PRIMS      0  /* u32[POLY_MAX_VERTEX_STREAMS]: generated */
+#define PAN_GS_RB_XFB_PRIMS  16 /* u32[POLY_MAX_VERTEX_STREAMS]: captured */
+#define PAN_GS_RB_OVERFLOW   32 /* u32[POLY_MAX_VERTEX_STREAMS]: clamped */
 
 struct panfrost_context {
    /* Gallium context */
@@ -292,6 +295,8 @@ struct panfrost_context {
       unsigned prim_queries; /* PRIMITIVES_GENERATED/EMITTED queries running */
       struct {
          bool queries;  /* count into prims_generated */
+         bool xfb;      /* advance the targets, count into tf_prims_generated */
+         uint8_t vpp;   /* vertices per geometry-shader output primitive */
       } slot[PAN_GS_RB_SLOTS];
    } gs_rb;
 
@@ -566,6 +571,11 @@ struct panfrost_uncompiled_shader {
        * that populates the primitives-generated counters. Compiled like MAIN. */
       struct panfrost_uncompiled_shader *count, *pre;
       struct panfrost_compiled_shader *count_cs, *pre_cs;
+      /* PATCH: the transform-feedback capture copy of RAST (a compute job
+       * over the rasterization draw's entries), when the geometry shader has
+       * transform feedback varyings. */
+      struct panfrost_uncompiled_shader *xfb;
+      struct panfrost_compiled_shader *xfb_cs;
       /* struct poly_gs_info, opaque here (poly_nir.h needs nir.h). */
       void *info;
       unsigned invocations;
@@ -711,7 +721,9 @@ int panfrost_tess_rb_alloc(struct panfrost_context *ctx,
 /* PATCH: geometry-shader primitive-counter readback (ctx->gs_rb). */
 void panfrost_gs_resolve(struct panfrost_context *ctx);
 bool panfrost_gs_rb_alloc(struct panfrost_context *ctx,
-                          struct panfrost_batch *batch, uint64_t *out_addr);
+                          struct panfrost_batch *batch, bool queries, bool xfb,
+                          uint8_t vpp,
+                          uint64_t *out_addr);
 
 /* PATCH: how many captured vertices fit the bound transform-feedback streams,
  * rounded down to whole output primitives. GL requires that a primitive which

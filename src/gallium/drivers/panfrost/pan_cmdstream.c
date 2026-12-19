@@ -3684,6 +3684,16 @@ panfrost_prepare_gs(struct panfrost_batch *batch,
    const uint64_t extra = gp_ptr.gpu + sizeof(struct poly_geometry_params);
    const uint64_t sink = extra + PAN_POLY_GP_STATS;
 
+   /* PATCH: transform feedback from the geometry shader (session 37). The
+    * pre-GS program (PRE) reads the bound streams' base addresses, sizes and
+    * byte offsets, clamps the capture to what fits (whole output primitives,
+    * the GL overflow rule) and bumps the per-stream captured-primitive
+    * counters, which panfrost_gs_resolve() folds into the CPU state. Without
+    * bound targets everything stays at the scratch sink. The capture job only
+    * exists when libpoly's lowering built its capture stores (so->gs.xfb). */
+   const bool gs_xfb = gs->gs.xfb && gs->gs.xfb_cs && gs->gs.xfb_cs->bin.gpu &&
+                       ctx->streamout.num_targets;
+
    struct poly_geometry_params params;
    poly_geometry_params_init(&params, in_prim, one);
    params.flat_outputs = 0;
@@ -3691,6 +3701,32 @@ panfrost_prepare_gs(struct panfrost_batch *batch,
       params.xfb_offs_ptrs[i] = sink;
       params.xfb_base_original[i] = sink;
       params.xfb_size[i] = 0;
+   }
+   if (gs_xfb) {
+      for (unsigned i = 0; i < MIN2(POLY_MAX_SO_BUFFERS,
+                                    ctx->streamout.num_targets); ++i) {
+         struct pipe_stream_output_target *target =
+            ctx->streamout.targets[i];
+         if (!target)
+            continue;
+
+         /* PRE reads the current byte offset through this pointer and
+          * advances it by what the capture wrote; the word lives in the batch
+          * pool, zeroed (panfrost_gs_resolve reads the CPU's copy back from
+          * the readback slot, not this one). */
+         struct pan_ptr off = pan_pool_alloc_aligned(&batch->pool.base, 16, 4);
+         if (!off.cpu)
+            return false;
+         memset(off.cpu, 0, 16);
+         *(uint32_t *)off.cpu =
+            pan_so_target(target)->offset *
+            (gs->stream_output.stride[i] * 4);
+         params.xfb_offs_ptrs[i] = off.gpu;
+
+         params.xfb_base_original[i] =
+            pan_resource(target->buffer)->plane.base + target->buffer_offset;
+         params.xfb_size[i] = target->buffer_size;
+      }
    }
    for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i) {
       params.xfb_prims_generated_counter[i] = sink + 32;
@@ -3705,11 +3741,23 @@ panfrost_prepare_gs(struct panfrost_batch *batch,
     * CPU-visible readback slot so panfrost_gs_resolve() can add them to
     * ctx->prims_generated; otherwise the scratch sink. Each stream has its own
     * word (poly_pre_gs bumps prims_generated_counter[i]). */
-   if (ctx->active_queries && ctx->gs_rb.prim_queries) {
+   if ((ctx->active_queries && ctx->gs_rb.prim_queries) || gs_xfb) {
       uint64_t slot;
-      if (panfrost_gs_rb_alloc(ctx, batch, &slot)) {
+      if (panfrost_gs_rb_alloc(ctx, batch,
+                               ctx->active_queries && ctx->gs_rb.prim_queries,
+                               gs_xfb,
+                               mesa_vertices_per_prim(gsi->mode), &slot)) {
          for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i)
             params.prims_generated_counter[i] = slot + 4 * i;
+         if (gs_xfb) {
+            for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i)
+               params.xfb_prims_generated_counter[i] =
+                  slot + PAN_GS_RB_XFB_PRIMS + 4 * i;
+            for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i)
+               params.xfb_overflow[i] = slot + PAN_GS_RB_OVERFLOW + 4 * i;
+            params.xfb_any_overflow =
+               slot + PAN_GS_RB_OVERFLOW + 4 * POLY_MAX_VERTEX_STREAMS;
+         }
       }
    }
 
@@ -3718,12 +3766,18 @@ panfrost_prepare_gs(struct panfrost_batch *batch,
                                  info->instance_count);
 
    if (params.count_buffer_stride) {
-      /* Only the transform-feedback path (not wired up) needs whole counts;
-       * MAIN alone writes into a scratch slot. */
-      struct pan_ptr cb = pan_pool_alloc_aligned(&batch->pool.base, 16, 16);
+      /* MAIN, COUNT and the prefix sum share the count buffer. The capture
+       * needs the whole per-primitive counts, prefix-summed: one entry per
+       * input primitive. */
+      const size_t cb_size =
+         gsi->prefix_sum
+            ? (size_t)params.input_primitives * params.count_buffer_stride
+            : 16;
+      struct pan_ptr cb =
+         pan_pool_alloc_aligned(&batch->pool.base, MAX2(cb_size, 16), 16);
       if (!cb.cpu)
          return false;
-      memset(cb.cpu, 0, 16);
+      memset(cb.cpu, 0, MAX2(cb_size, 16));
       params.count_buffer = cb.gpu;
    }
 
@@ -3789,6 +3843,10 @@ panfrost_launch_gs_prerast(struct panfrost_batch *batch,
    struct panfrost_context *ctx = batch->ctx;
    const mesa_shader_stage st = MESA_SHADER_GEOMETRY;
    struct panfrost_uncompiled_shader *gs = ctx->uncompiled[st];
+   const struct poly_gs_info *gsi = gs->gs.info;
+   const bool gs_xfb = gs->gs.xfb && gs->gs.xfb_cs && gs->gs.xfb_cs->bin.gpu &&
+                       ctx->streamout.num_targets;
+   const bool prefix_sum = gs_xfb && gsi->prefix_sum && gsi->count_words;
 
    /* Either program can be empty (no binary, no descriptor): a vertex shader
     * whose outputs the linker folded into the geometry shader, a MAIN with a
@@ -3823,6 +3881,14 @@ panfrost_launch_gs_prerast(struct panfrost_batch *batch,
                                                                draw->count),
                                info->instance_count);
       batch->compute_count++;
+
+      /* PATCH: the capture needs whole counts: prefix-sum them before PRE. */
+      if (prefix_sum) {
+         panlib_prefix_sum_geom(batch, panlib_1d(1),
+                                PANLIB_BARRIER_JM_BARRIER,
+                                ctx->poly.geometry_params);
+         batch->compute_count++;
+      }
    }
 
    if (gs->gs.pre_cs && gs->gs.pre_cs->bin.gpu) {
@@ -3856,6 +3922,27 @@ panfrost_launch_gs_prerast(struct panfrost_batch *batch,
                                                             draw->count),
                             info->instance_count);
    batch->compute_count++;
+
+   if (gs_xfb) {
+      /* PATCH: the transform-feedback capture of the geometry shader, over
+       * the rasterization draw's entries (one invocation per index). Runs
+       * after MAIN wrote the index buffer and before the rasterization draw,
+       * with the geometry stage's resources (same sysvals as MAIN). */
+      const uint32_t prims = u_decomposed_prims_for_vertices(info->mode,
+                                                             draw->count);
+      ctx->prog[st] = gs->gs.xfb_cs;
+      batch->rsd[st] = panfrost_emit_compute_shader_meta(batch, st);
+      batch->uniform_buffers[st] = panfrost_emit_const_buf(
+         batch, st, &batch->nr_uniform_buffers[st], &batch->push_uniforms[st],
+         &batch->nr_push_uniforms[st]);
+      JOBX(launch_gfx_compute)(
+         batch, st,
+         poly_gs_rast_vertices(gsi->shape, gsi->max_indices, prims,
+                               info->instance_count),
+         poly_gs_rast_instances(gsi->shape, gsi->max_indices, prims,
+                                info->instance_count));
+      batch->compute_count++;
+   }
 
    ctx->prog[st] = rast;
    batch->rsd[st] = saved_rsd;
@@ -3924,6 +4011,13 @@ panfrost_prepare_gs_tess(struct panfrost_batch *batch, uint64_t tess_draw,
    const uint64_t extra = gp_ptr.gpu + sizeof(struct poly_geometry_params);
    const uint64_t sink = extra + PAN_POLY_GP_STATS;
 
+   /* PATCH: transform feedback from the geometry shader after tessellation.
+    * Same wiring as panfrost_prepare_gs: the bound streams' bases, sizes and
+    * offsets, the captured-primitive counters and the overflow words into the
+    * readback slot, and a count buffer big enough for the prefix sum. */
+   const bool gs_xfb = gs->gs.xfb && gs->gs.xfb_cs && gs->gs.xfb_cs->bin.gpu &&
+                       ctx->streamout.num_targets;
+
    struct poly_geometry_params params;
    poly_geometry_params_init(&params, in_prim, one);
    params.flat_outputs = 0;
@@ -3931,6 +4025,28 @@ panfrost_prepare_gs_tess(struct panfrost_batch *batch, uint64_t tess_draw,
       params.xfb_offs_ptrs[i] = sink;
       params.xfb_base_original[i] = sink;
       params.xfb_size[i] = 0;
+   }
+   if (gs_xfb) {
+      for (unsigned i = 0; i < MIN2(POLY_MAX_SO_BUFFERS,
+                                    ctx->streamout.num_targets); ++i) {
+         struct pipe_stream_output_target *target =
+            ctx->streamout.targets[i];
+         if (!target)
+            continue;
+
+         struct pan_ptr off = pan_pool_alloc_aligned(&batch->pool.base, 16, 4);
+         if (!off.cpu)
+            return false;
+         memset(off.cpu, 0, 16);
+         *(uint32_t *)off.cpu =
+            pan_so_target(target)->offset *
+            (gs->stream_output.stride[i] * 4);
+         params.xfb_offs_ptrs[i] = off.gpu;
+
+         params.xfb_base_original[i] =
+            pan_resource(target->buffer)->plane.base + target->buffer_offset;
+         params.xfb_size[i] = target->buffer_size;
+      }
    }
    for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i) {
       params.xfb_prims_generated_counter[i] = sink + 32;
@@ -3940,13 +4056,42 @@ panfrost_prepare_gs_tess(struct panfrost_batch *batch, uint64_t tess_draw,
    params.xfb_any_overflow = sink + 56;
    params.count_buffer_stride = gsi->count_words * 4;
 
+   /* The geometry shader's pre-GS program bumps prims_generated_counter even
+    * without XFB (a primitive query running); route it to a readback slot
+    * too, exactly as panfrost_prepare_gs does. */
+   const bool gs_queries = ctx->active_queries && ctx->gs_rb.prim_queries;
+   if (gs_xfb || gs_queries) {
+      uint64_t slot;
+      if (panfrost_gs_rb_alloc(ctx, batch, gs_queries, gs_xfb,
+                               mesa_vertices_per_prim(gsi->mode), &slot)) {
+         if (gs_queries) {
+            for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i)
+               params.prims_generated_counter[i] = slot + 4 * i;
+         }
+         if (gs_xfb) {
+            for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i) {
+               params.xfb_prims_generated_counter[i] =
+                  slot + PAN_GS_RB_XFB_PRIMS + 4 * i;
+               params.xfb_overflow[i] = slot + PAN_GS_RB_OVERFLOW + 4 * i;
+            }
+            params.xfb_any_overflow =
+               slot + PAN_GS_RB_OVERFLOW + 4 * POLY_MAX_VERTEX_STREAMS;
+         }
+      }
+   }
+
    if (params.count_buffer_stride) {
-      /* MAIN alone writes into a scratch slot (no XFB prefix sum). */
-      struct pan_ptr cb = pan_pool_alloc_aligned(&batch->pool.base, 16, 16);
-      if (!cb.cpu)
-         return false;
-      memset(cb.cpu, 0, 16);
-      params.count_buffer = cb.gpu;
+      /* With transform feedback the prefix sum needs one entry per input
+       * primitive; the indices are only known on the GPU after the indirect
+       * setup, so poly_gs_setup_indirect allocates the buffer from the heap
+       * (a->prefix_sum). Without XFB MAIN alone writes into a scratch slot. */
+      if (!gs_xfb) {
+         struct pan_ptr cb = pan_pool_alloc_aligned(&batch->pool.base, 16, 16);
+         if (!cb.cpu)
+            return false;
+         memset(cb.cpu, 0, 16);
+         params.count_buffer = cb.gpu;
+      }
    }
 
    out->index_base = 0;
@@ -3979,12 +4124,13 @@ panfrost_prepare_gs_tess(struct panfrost_batch *batch, uint64_t tess_draw,
    struct panlib_gs_indirect_params *a = args.cpu;
    memset(a, 0, sizeof(*a));
    a->draw = tess_draw;
+   
    a->vp = vp_ptr.gpu;
    a->p = gp_ptr.gpu;
    a->heap = dev->poly_heap_state->ptr.gpu;
    a->vs_outputs = vs_outputs;
    a->prim = in_prim;
-   a->prefix_sum = 0;
+   a->prefix_sum = gs_xfb && gsi->prefix_sum;
    a->max_indices = gsi->max_indices;
    a->shape = gsi->shape;
 
@@ -4018,6 +4164,16 @@ panfrost_launch_gs_tess(struct panfrost_batch *batch,
    struct panfrost_context *ctx = batch->ctx;
    const mesa_shader_stage st = MESA_SHADER_GEOMETRY;
    struct panfrost_uncompiled_shader *gs = ctx->uncompiled[st];
+   const struct poly_gs_info *gsi = gs->gs.info;
+   const bool gs_xfb = gs->gs.xfb && gs->gs.xfb_cs && gs->gs.xfb_cs->bin.gpu &&
+                       ctx->streamout.num_targets;
+   const bool gs_queries = ctx->active_queries && ctx->gs_rb.prim_queries;
+   const bool gs_pre = (gs_xfb || gs_queries) && gs->gs.pre_cs &&
+                       gs->gs.pre_cs->bin.gpu;
+   const bool gs_count = (gs_xfb || gs_queries) && gs->gs.count_cs &&
+                         gs->gs.count_cs->bin.gpu;
+   const bool prefix_sum = (gs_xfb || gs_queries) && gsi->prefix_sum &&
+                           gsi->count_words;
 
    panlib_gs_setup_indirect(batch, panlib_1d(1),
                             (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
@@ -4025,18 +4181,61 @@ panfrost_launch_gs_tess(struct panfrost_batch *batch,
                             gt->args_gpu);
    batch->compute_count++;
 
-   gt->args->jobs[PANLIB_GS_JOB_VS] =
-      JOBX(launch_gfx_compute_parked)(batch, MESA_SHADER_TESS_EVAL);
-
-   if (!gs->gs.main_cs->bin.gpu)
-      return;
-
+   /* Save the geometry stage's state (the RAST program's RSD, UBOs, push
+    * uniforms) before the pre-GS stages and MAIN overwrite it. */
    struct panfrost_compiled_shader *rast = ctx->prog[st];
    uint64_t saved_rsd = batch->rsd[st];
    uint64_t saved_ubo = batch->uniform_buffers[st];
    uint64_t saved_push = batch->push_uniforms[st];
    unsigned saved_nr_push = batch->nr_push_uniforms[st];
    unsigned saved_nr_ubos = batch->nr_uniform_buffers[st];
+
+   gt->args->jobs[PANLIB_GS_JOB_VS] =
+      JOBX(launch_gfx_compute_parked)(batch, MESA_SHADER_TESS_EVAL);
+
+   /* PATCH: with transform feedback or a primitive query running, libpoly's
+    * pre-GS stages run in front of MAIN (PanVK's launch_gs_v9): COUNT (when
+    * the topology is dynamic, grid patched by the setup), the serial prefix
+    * sum, PRE (the offsets, clamp and counters), then MAIN and the capture
+    * copy. */
+   if (gs_count || gs_pre) {
+      if (gs->gs.count_cs && gs->gs.count_cs->bin.gpu) {
+         ctx->prog[st] = gs->gs.count_cs;
+         batch->rsd[st] = panfrost_emit_compute_shader_meta(batch, st);
+         batch->uniform_buffers[st] = panfrost_emit_const_buf(
+            batch, st, &batch->nr_uniform_buffers[st],
+            &batch->push_uniforms[st], &batch->nr_push_uniforms[st]);
+         gt->args->jobs[PANLIB_GS_JOB_COUNT] =
+            JOBX(launch_gfx_compute_parked)(batch, st);
+      }
+      if (prefix_sum) {
+            panlib_prefix_sum_geom(batch, panlib_1d(1),
+                                   PANLIB_BARRIER_JM_BARRIER,
+                                   gt->args->p);
+            batch->compute_count++;
+      }
+
+      if (gs_pre) {
+               ctx->prog[st] = gs->gs.pre_cs;
+         batch->rsd[st] = panfrost_emit_compute_shader_meta(batch, st);
+         batch->uniform_buffers[st] = panfrost_emit_const_buf(
+            batch, st, &batch->nr_uniform_buffers[st],
+            &batch->push_uniforms[st], &batch->nr_push_uniforms[st]);
+         JOBX(launch_gfx_compute)(batch, st, 1, 1);
+         batch->compute_count++;
+      }
+   }
+
+   if (!gs->gs.main_cs->bin.gpu)
+   {
+      ctx->prog[st] = rast;
+      batch->rsd[st] = saved_rsd;
+      batch->uniform_buffers[st] = saved_ubo;
+      batch->push_uniforms[st] = saved_push;
+      batch->nr_push_uniforms[st] = saved_nr_push;
+      batch->nr_uniform_buffers[st] = saved_nr_ubos;
+      return;
+   }
 
    ctx->prog[st] = gs->gs.main_cs;
    batch->rsd[st] = panfrost_emit_compute_shader_meta(batch, st);
@@ -4046,6 +4245,20 @@ panfrost_launch_gs_tess(struct panfrost_batch *batch,
 
    gt->args->jobs[PANLIB_GS_JOB_MAIN] =
       JOBX(launch_gfx_compute_parked)(batch, st);
+
+   if (gs_xfb) {
+      /* PATCH: the transform-feedback capture (PanVK's PANLIB_GS_JOB_XFB),
+      * parked behind the indirect setup like MAIN: its grid is the
+      * rasterization draw's entry count, only known on the GPU. The prefix
+      * sum runs in the setup when it is needed (a->prefix_sum). */
+      ctx->prog[st] = gs->gs.xfb_cs;
+      batch->rsd[st] = panfrost_emit_compute_shader_meta(batch, st);
+      batch->uniform_buffers[st] = panfrost_emit_const_buf(
+         batch, st, &batch->nr_uniform_buffers[st], &batch->push_uniforms[st],
+         &batch->nr_push_uniforms[st]);
+      gt->args->jobs[PANLIB_GS_JOB_XFB] =
+         JOBX(launch_gfx_compute_parked)(batch, st);
+   }
 
    ctx->prog[st] = rast;
    batch->rsd[st] = saved_rsd;
@@ -4240,7 +4453,10 @@ panfrost_prepare_tess(struct panfrost_batch *batch,
     * (panfrost_tess_resolve). */
    *out_rb_slot = -1;
    const bool xfb = ctx->streamout.num_targets && tes->xfb;
-   const bool queries = ctx->active_queries && ctx->tess_rb.prim_queries;
+   /* A geometry shader after the TES counts the primitives it emits itself
+    * (its pre-GS program), not the tessellator's input to it. */
+   const bool queries = ctx->active_queries && ctx->tess_rb.prim_queries &&
+                        !ctx->uncompiled[MESA_SHADER_GEOMETRY];
    if (xfb || queries) {
       const uint8_t vpp = tp.points_mode ? 1 : tp.isolines ? 2 : 3;
       *out_rb_slot = panfrost_tess_rb_alloc(ctx, batch, vpp, queries, xfb);
@@ -4607,9 +4823,12 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
       panfrost_launch_xfb(batch, info, draw->count);
    }
 
-   /* Increment transform feedback offsets */
+   /* Increment transform feedback offsets. A geometry shader's capture
+    * advances them itself (the pre-GS program's byte offsets, folded into the
+    * CPU state by panfrost_gs_resolve); the VS's capture job does not cover
+    * it. */
 #if PAN_ARCH == 9
-   if (!has_tes)
+   if (!has_tes && !gs)
 #endif
    panfrost_update_streamout_offsets(ctx);
 

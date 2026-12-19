@@ -1266,6 +1266,114 @@ panfrost_create_tess(struct pipe_context *pctx,
    return nir;
 }
 
+/* PATCH: transform feedback from a geometry shader (session 37). libpoly's
+ * RAST program carries the capture stores (create_gs_rast_shader emits them
+ * from gs->xfb_info): every rasterization output vertex writes its XFB data
+ * at xfb_base + (index * stride) + offset, with the index the pre-GS
+ * program's prefix sum computed for its primitive. On Mali the hardware
+ * vertex shader is split by IDVS and the draw may be culled, so the stores
+ * are taken out of the hardware RAST and a copy of RAST runs as a COMPUTE
+ * job over the entries of the rasterization draw instead (PanVK's
+ * panvk_v9_gs_rast_to_xfb on this exact silicon):
+ *
+ *  - invocation x shades rasterization output vertex x: the vertex ID is the
+ *    entry x of the draw's index buffer (restart entries, 0xffffffff, are
+ *    skipped); the instance ID is the grid's y, the draw's instance count;
+ *  - the caller strips RAST's own store_output instructions: the capture is
+ *    the whole job.
+ *
+ * `shape` is the geometry shader's poly_gs_info::shape. */
+struct panfrost_gs_xfb_ids {
+   nir_def *vid, *iid;
+};
+
+static bool
+panfrost_gs_xfb_replace_ids(nir_builder *b, nir_intrinsic_instr *intr,
+                            void *data)
+{
+   const struct panfrost_gs_xfb_ids *ids = data;
+
+   if (intr->intrinsic == nir_intrinsic_load_vertex_id)
+      nir_def_replace(&intr->def, ids->vid);
+   else if (intr->intrinsic == nir_intrinsic_load_instance_id)
+      nir_def_replace(&intr->def, ids->iid);
+   else
+      return false;
+
+   return true;
+}
+
+static bool
+panfrost_strip_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const nir_intrinsic_op *op = data;
+
+   if (intr->intrinsic != *op)
+      return false;
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static void
+panfrost_gs_rast_to_xfb(nir_shader *nir, enum poly_gs_shape shape)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_cf_list body;
+   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+
+   /* x walks the rasterization draw (index buffer entry or vertex), y its
+    * instances, like the draw built by panfrost_prepare_gs. */
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   struct panfrost_gs_xfb_ids ids = {
+      .vid = x,
+      .iid = nir_channel(&b, gid, 1),
+   };
+   nir_def *valid = nir_imm_true(&b);
+
+   if (poly_gs_indexed(shape)) {
+      /* panfrost_prepare_gs stores the index buffer address (dynamic, or the
+       * static topology) in output_index_buffer. Restart entries are not
+       * vertices. */
+      nir_def *p = nir_load_geometry_param_buffer_poly(&b);
+      nir_def *ib = nir_load_global_constant(
+         &b, 1, 64,
+         nir_iadd_imm(&b, p,
+                      offsetof(struct poly_geometry_params,
+                               output_index_buffer)),
+         .align_mul = 8);
+
+      if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+         ids.vid = nir_load_global(
+            &b, 1, 32, nir_iadd(&b, ib, nir_u2u64(&b, nir_imul_imm(&b, x, 4))),
+            .align_mul = 4);
+         valid = nir_ine_imm(&b, ids.vid, 0xffffffff);
+      } else {
+         nir_def *word = nir_load_global(
+            &b, 1, 32,
+            nir_iadd(&b, ib, nir_u2u64(&b, nir_iand_imm(&b, x, ~3u))),
+            .align_mul = 4);
+         ids.vid = nir_ubitfield_extract(
+            &b, word, nir_imul_imm(&b, nir_iand_imm(&b, x, 3), 8),
+            nir_imm_int(&b, 8));
+         valid = nir_ine_imm(&b, ids.vid, 0xff);
+      }
+   }
+
+   nir_push_if(&b, valid);
+   nir_cf_reinsert(&body, b.cursor);
+   nir_pop_if(&b, NULL);
+   nir_progress(true, impl, nir_metadata_none);
+
+   nir_shader_intrinsics_pass(nir, panfrost_gs_xfb_replace_ids,
+                              nir_metadata_none, &ids);
+   nir_remove_dead_variables(nir, nir_var_shader_in | nir_var_shader_out,
+                             NULL);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+
 /* PATCH: lower a geometry shader CSO with libpoly (see the top of this file).
  * Returns the RAST program, which becomes so->nir; MAIN, COUNT and PRE are
  * compiled now, once: they have no key. */
@@ -1389,6 +1497,56 @@ panfrost_create_gs(struct pipe_context *pctx,
       u->nir = NULL;
       *aux[i].so_out = u;
       *aux[i].cs_out = c;
+   }
+
+   /* PATCH: the transform-feedback capture (session 37). libpoly's RAST
+   * program carries the capture stores when the geometry shader has XFB
+   * varyings (create_gs_rast_shader emits them from gs->xfb_info): every
+   * rasterization output vertex writes its XFB data at xfb_base + (index *
+   * stride) + offset, with the index the pre-GS prefix sum computed for its
+   * primitive. On Mali the hardware vertex shader is split by IDVS and the
+   * draw may be culled, so the stores are taken out of the hardware RAST and
+   * a copy of RAST runs as a COMPUTE job over the entries of the
+   * rasterization draw instead (PanVK's panvk_v9_gs_rast_to_xfb, this exact
+   * silicon). */
+   if (info->xfb && rast) {
+      nir_shader *xfb = nir_shader_clone(NULL, rast);
+      panfrost_gs_rast_to_xfb(xfb, info->shape);
+
+      const nir_intrinsic_op store_output = nir_intrinsic_store_output;
+      NIR_PASS(_, xfb, nir_shader_intrinsics_pass, panfrost_strip_intrinsic,
+               nir_metadata_control_flow, (void *)&store_output);
+      NIR_PASS(_, xfb, nir_opt_dce);
+
+      /* The hardware RAST program must not capture: IDVS runs it twice per
+       * vertex and it can be culled or discarded. The capture is the compute
+       * copy's job alone (PanVK's panvk_v9_strip_intrinsic on RAST). */
+      const nir_intrinsic_op store_global = nir_intrinsic_store_global;
+      NIR_PASS(_, rast, nir_shader_intrinsics_pass, panfrost_strip_intrinsic,
+               nir_metadata_control_flow, (void *)&store_global);
+      NIR_PASS(_, rast, nir_opt_dce);
+      nir_shader_gather_info(rast, nir_shader_get_entrypoint(rast));
+
+      NIR_PASS(_, xfb, poly_nir_lower_sysvals);
+      xfb->info.stage = MESA_SHADER_COMPUTE;
+      memset(&xfb->info.cs, 0, sizeof(xfb->info.cs));
+      xfb->info.workgroup_size[0] = 1;
+      xfb->info.workgroup_size[1] = 1;
+      xfb->info.workgroup_size[2] = 1;
+      xfb->info.workgroup_size_variable = false;
+      xfb->xfb_info = NULL;
+
+      struct panfrost_uncompiled_shader *xu = panfrost_alloc_shader(xfb);
+      ralloc_steal(so, xu);
+      ralloc_steal(xu, xfb);
+      struct panfrost_compiled_shader *xc = panfrost_alloc_variant(xu);
+      memset(xc, 0, sizeof(*xc));
+      panfrost_shader_get(pctx->screen, &ctx->shaders, &ctx->descs, xu,
+                          &ctx->base.debug, xc, 0);
+      ralloc_free(xfb);
+      xu->nir = NULL;
+      so->gs.xfb = xu;
+      so->gs.xfb_cs = xc;
    }
 
    return rast;

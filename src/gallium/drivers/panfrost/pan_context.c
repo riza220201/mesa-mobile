@@ -1090,7 +1090,9 @@ panfrost_tess_resolve(struct panfrost_context *ctx)
  * be created or is full; the caller then sends the counter to the sink. */
 bool
 panfrost_gs_rb_alloc(struct panfrost_context *ctx,
-                     struct panfrost_batch *batch, uint64_t *out_addr)
+                     struct panfrost_batch *batch, bool queries, bool xfb,
+                     uint8_t vpp,
+                     uint64_t *out_addr)
 {
    struct panfrost_device *dev = pan_device(ctx->base.screen);
 
@@ -1113,7 +1115,9 @@ panfrost_gs_rb_alloc(struct panfrost_context *ctx,
       return false;
 
    unsigned i = ctx->gs_rb.num_slots++;
-   ctx->gs_rb.slot[i].queries = true;
+   ctx->gs_rb.slot[i].queries = queries;
+   ctx->gs_rb.slot[i].xfb = xfb;
+   ctx->gs_rb.slot[i].vpp = vpp;
    memset((uint8_t *)ctx->gs_rb.bo->ptr.cpu + i * PAN_GS_RB_SLOT_SIZE, 0,
           PAN_GS_RB_SLOT_SIZE);
    panfrost_batch_write_bo(batch, ctx->gs_rb.bo);
@@ -1144,6 +1148,48 @@ panfrost_gs_resolve(struct panfrost_context *ctx)
       if (ctx->gs_rb.slot[i].queries) {
          for (unsigned s = 0; s < 4; s++)
             ctx->prims_generated += prims[s];
+      }
+
+      /* PATCH: the transform-feedback capture of a geometry shader. PRE
+       * clamped each stream's primitives to what fits the bound buffer and
+       * wrote the captured primitive counts and overflow flags into the slot;
+       * the captured vertices are primitives * vertices-per-output-primitive.
+       * PRIMITIVES_WRITTEN counts primitives, the target offsets count
+       * vertices. Every buffer of a stream receives that stream's primitives. */
+      if (ctx->gs_rb.slot[i].xfb) {
+         const uint32_t *xfbs =
+            (const uint32_t *)(slot + PAN_GS_RB_XFB_PRIMS);
+         const uint32_t *overflow =
+            (const uint32_t *)(slot + PAN_GS_RB_OVERFLOW);
+         const uint32_t vpp = MAX2(ctx->gs_rb.slot[i].vpp, 1);
+         for (unsigned s = 0; s < 4; s++) {
+            ctx->tf_prims_generated += xfbs[s];
+            if (overflow[s])
+               ctx->tf_overflowed = true;
+         }
+
+         /* The GS's own pipe_stream_output_info: stride in words, stream of
+          * each output buffer. */
+         const struct panfrost_uncompiled_shader *gs =
+            ctx->uncompiled[MESA_SHADER_GEOMETRY];
+         const struct pipe_stream_output_info *so =
+            gs ? &gs->stream_output : NULL;
+         if (so) {
+            for (unsigned t = 0; t < ctx->streamout.num_targets; ++t) {
+               if (!ctx->streamout.targets[t] || !so->stride[t])
+                  continue;
+               unsigned stream = 0;
+               for (unsigned o = 0; o < so->num_outputs; o++) {
+                  if (so->output[o].output_buffer == t) {
+                     stream = so->output[o].stream;
+                     break;
+                  }
+               }
+               pan_so_target(ctx->streamout.targets[t])->offset +=
+                  xfbs[stream] * vpp;
+            }
+         }
+         ctx->dirty |= PAN_DIRTY_SO;
       }
    }
 
