@@ -520,6 +520,23 @@ can_remove_var(nir_variable *var, UNUSED void *data)
    return true;
 }
 
+/* A tessellation control shader can only index its per-vertex outputs with
+ * gl_InvocationID, so a shader that writes one uses that input. With a single
+ * output vertex the index is already folded to 0 here, but the input is still
+ * active and belongs in GL_PROGRAM_INPUT
+ * (dEQP-GLES31.functional.program_interface_query.program_input.resource_list.separable_tess_ctrl.empty).
+ * A variable that the GLSL source never mentions is gone before this.
+ */
+static bool
+can_remove_var_tcs(nir_variable *var, UNUSED void *data)
+{
+   if (var->data.mode == nir_var_system_value &&
+       var->data.location == SYSTEM_VALUE_INVOCATION_ID)
+      return false;
+
+   return can_remove_var(var, NULL);
+}
+
 /* Variables used by gl_program::raster_pos_nir must stay in the vertex shader
  * so that the uniform linker gives them storage.
  */
@@ -4345,7 +4362,8 @@ gl_nir_link_glsl(struct gl_context *ctx, struct gl_shader_program *prog)
             nir_var_uniform | nir_var_image | nir_var_mem_ubo |
             nir_var_mem_ssbo | nir_var_system_value;
          nir_remove_dead_variables_options opts = {
-            .can_remove_var = can_remove_var,
+            .can_remove_var = i == MESA_SHADER_TESS_CTRL ? can_remove_var_tcs
+                                                         : can_remove_var,
          };
          struct set *raster_pos_vars = NULL;
          nir_shader *raster_pos_nir = shader->Program->raster_pos_nir;
