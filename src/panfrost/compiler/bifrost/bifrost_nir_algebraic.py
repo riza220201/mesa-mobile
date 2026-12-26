@@ -26,6 +26,31 @@ opt_bool_bitwise = [
     (('ior', 'a@1', ('inot', 'b@1')), ('bcsel', b, a, True)),
 ]
 
+# RelaxedPrecision never covers a comparison, so mediump values are widened just
+# to be compared. Widening is exact: compare the 16-bit values, two at a time.
+opt_mediump_compare = []
+for op in ['flt', 'fge', 'feq', 'fneu']:
+    opt_mediump_compare += [
+        ((op, ('f2f32', 'a@16'), ('f2f32', 'b@16')), (op, a, b)),
+        ((op, ('f2f32', 'a@16'), '#b(is_representable_as_f16)'),
+         (op, a, ('f2f16', b))),
+        ((op, '#a(is_representable_as_f16)', ('f2f32', 'b@16')),
+         (op, ('f2f16', a), b)),
+    ]
+
+opt_mediump_compare += [
+    (('bcsel', a, ('f2f32', 'b@16'), ('f2f32', 'c@16')),
+     ('f2f32', ('bcsel', a, b, c))),
+    (('bcsel', a, ('f2f32(is_used_once)', 'b@16'), '#c(is_representable_as_f16)'),
+     ('f2f32', ('bcsel', a, b, ('f2f16', c)))),
+    (('bcsel', a, '#b(is_representable_as_f16)', ('f2f32(is_used_once)', 'c@16')),
+     ('f2f32', ('bcsel', a, ('f2f16', b), c))),
+]
+
+opt_mediump_late = [
+    (('f2f16', ('f2f32', 'a@16')), a),
+]
+
 algebraic_late = [
     # Canonical form. The scheduler will convert back if it makes sense.
     (('fmul', a, 2.0), ('fadd', a, a)),
@@ -265,6 +290,10 @@ def run():
 
     print(nir_algebraic.AlgebraicPass("bifrost_nir_opt_boolean_bitwise",
                                       opt_bool_bitwise).render())
+    print(nir_algebraic.AlgebraicPass("bifrost_nir_opt_mediump_compare",
+                                      opt_mediump_compare).render())
+    print(nir_algebraic.AlgebraicPass("bifrost_nir_opt_mediump_late",
+                                      opt_mediump_late).render())
     print(nir_algebraic.AlgebraicPass("bifrost_nir_lower_algebraic_late",
                                       algebraic_late,
                                       [

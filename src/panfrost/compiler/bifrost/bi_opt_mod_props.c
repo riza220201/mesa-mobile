@@ -504,8 +504,8 @@ bi_is_var_tex(bi_instr *var, bi_instr *tex)
  *    indices, computed or zero LOD.
  */
 static bool
-bi_optimizer_var_tex_buf(bi_context *ctx, bi_block *block, bi_instr *var,
-                         bi_instr *split, bi_instr *collect, bi_instr *tex)
+bi_optimizer_var_tex_buf(bi_context *ctx, bi_instr *var, bi_instr *split,
+                         bi_instr *collect, bi_instr *tex)
 {
    if (var->op != BI_OPCODE_LD_VAR_BUF_IMM_F32)
       return false;
@@ -556,6 +556,23 @@ bi_optimizer_var_tex_buf(bi_context *ctx, bi_block *block, bi_instr *var,
    if (!bi_is_equiv(tex->src[0], collect->dest[0]))
       return false;
 
+   /* The fused fetch has no write mask, only a register count: it returns the
+    * first components. A shader that reads only alpha would get red. */
+   if (tex->write_mask & (tex->write_mask + 1))
+      return false;
+
+   /* There is one hidden position per thread. An explicit or centroid one that
+    * is still in flight can reach a fused fetch behind it, even if the fetch
+    * computes its own (a few pixels of each picture with
+    * interpolateAtOffset()). */
+   bi_foreach_instr_global(ctx, other) {
+      if (bi_get_opcode_props(other)->message == BIFROST_MESSAGE_VARYING &&
+          other->source_format != BI_SOURCE_FORMAT_FLAT16 &&
+          other->source_format != BI_SOURCE_FORMAT_FLAT32 &&
+          other->sample != BI_SAMPLE_CENTER)
+         return false;
+   }
+
    /* Construct the corresponding fused instruction where the texture is,
     * so its descriptor sources dominate it. */
    bi_builder b = bi_init_builder(ctx, bi_before_instr(tex));
@@ -567,34 +584,11 @@ bi_optimizer_var_tex_buf(bi_context *ctx, bi_block *block, bi_instr *var,
    I->register_format = tex->register_format;
    I->write_mask = tex->write_mask;
    I->skip = tex->skip;
-   /* The blob's form (its 82 FS): a colour load SAMPLE.STOREs the
-    * interpolation position and the fused fetch RETRIEVEs it, so the
-    * position is computed once for both messages instead of once each.
-    * RETRIEVE is only legal when ANOTHER varying message stores a position
-    * and executes before the fetch: vartexprobe's fused-highp (the fetch's
-    * texel IS the output, the coordinate load is the only one and it dies
-    * with the fusion) misrenders with RETRIEVE — the VT unit interpolates
-    * from a position nobody stored. The scheduler places every varying load
-    * before the fetch (loads are de-prioritized for latency hiding), so a
-    * different-varying STORE load anywhere in the block is a position the
-    * fetch can reuse; with none, keep the self-contained CENTRE_STORE (its
-    * cost is the same when there is nothing to reuse). */
-   bool stored_position = false;
-   bi_foreach_instr_in_block(block, prev) {
-      if (bi_get_opcode_props(prev)->message == BIFROST_MESSAGE_VARYING) {
-         if (prev != var && prev->update == BI_UPDATE_STORE) {
-            stored_position = true;
-            break;
-         }
-      }
-   }
-
-   if (stored_position) {
-      I->update = BI_UPDATE_RETRIEVE;
-      var->sample = BI_SAMPLE_SAMPLE;
-   } else {
-      I->update = BI_UPDATE_STORE;
-   }
+   /* Interpolates its own position. Reusing one that another varying load
+    * stored is cheaper (the blob's form), but whether one runs before this
+    * fetch is only known once the block is scheduled:
+    * bi_opt_var_position_chain() decides. */
+   I->update = BI_UPDATE_STORE;
 
    /* Dead code elimination will clean up the load, split and collect */
    return true;
@@ -698,8 +692,8 @@ bi_opt_mod_prop_backward(bi_context *ctx)
                bi_instr *tex = uses[collect->dest[0].value];
 
                if (tex && !BITSET_TEST(multiple, collect->dest[0].value)) {
-                  propagated = bi_optimizer_var_tex_buf(ctx, block, I, use,
-                                                        collect, tex);
+                  propagated = bi_optimizer_var_tex_buf(ctx, I, use, collect,
+                                                        tex);
 
                   /* The fused instruction takes over the texture's
                    * destination; the texture itself must go, or two
@@ -751,6 +745,16 @@ bi_opt_var_position_chain(bi_context *ctx)
       bool position_stored = false;
 
       bi_foreach_instr_in_block(block, I) {
+         /* The fused fetch reuses a position that is already there. It must
+          * not count on one that is not: a flat load stores none, and the
+          * scheduler may have put the fetch first. Its own store is not
+          * offered to later loads: no blob code shows that form. */
+         if (I->op == BI_OPCODE_VAR_TEX_BUF_SINGLE) {
+            if (position_stored)
+               I->update = BI_UPDATE_RETRIEVE;
+            continue;
+         }
+
          if (bi_get_opcode_props(I)->message != BIFROST_MESSAGE_VARYING)
             continue;
 
@@ -762,13 +766,12 @@ bi_opt_var_position_chain(bi_context *ctx)
              I->source_format == BI_SOURCE_FORMAT_FLAT32)
             continue;
 
-         /* CLOBBER also writes the position, so a later load could reuse it,
-          * but it carries its own (explicit/centroid) sample semantics. Treat
-          * any non-CENTER store as a chain break: a centroid or explicit
-          * position must never be reused by a centre-qualified load. */
+         /* CLOBBER also writes the position, with its own (explicit/centroid)
+          * sample semantics. Any message that is not a CENTER store breaks the
+          * chain: the position it leaves behind must never be reused by a
+          * centre-qualified load. */
          if (I->update != BI_UPDATE_STORE || I->sample != BI_SAMPLE_CENTER) {
-            if (I->update == BI_UPDATE_STORE)
-               position_stored = false;
+            position_stored = false;
             continue;
          }
 

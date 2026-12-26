@@ -233,8 +233,10 @@ collect_output_types(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (output->type == nir_type_invalid) {
       output->type = nir_intrinsic_src_type(intr);
    } else {
-      /* Stores to the same varying must always have the same type */
-      assert(output->type == nir_intrinsic_src_type(intr));
+      /* Stores to the same varying must always have the same size. int and
+       * uint can meet here, their bits are the same. */
+      assert(nir_alu_type_get_type_size(output->type) ==
+             nir_alu_type_get_type_size(nir_intrinsic_src_type(intr)));
    }
 
    unsigned component = nir_intrinsic_component(intr);
@@ -1240,10 +1242,131 @@ optimize_static_topology(struct poly_gs_info *info, nir_shader *gs)
    info->shape = POLY_GS_SHAPE_STATIC_INDEXED;
 }
 
+/*
+ * The rasterization and transform feedback variants run the geometry shader
+ * again, once per output vertex, but its atomics must not happen again and all
+ * the runs have to see the results of the first one. So the main shader, which
+ * runs once per input primitive, logs the results in execution order and the
+ * other variants read them back.
+ *
+ * The driver selects the behaviour of each variant by replacing
+ * load_shader_output_pan: nonzero runs the atomic and logs it, zero replays.
+ *
+ * Returns the number of 32-bit words to log per input primitive. A loop that is
+ * not unrolled gets room for GS_LOG_LOOP_ITERATIONS iterations, later ones share
+ * the last entry.
+ */
+#define GS_LOG_LOOP_ITERATIONS 32
+#define GS_LOG_MAX_WORDS       1024
+
+static bool
+is_api_atomic(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+      return nir_deref_mode_is_one_of(nir_src_as_deref(intr->src[0]),
+                                      nir_var_mem_ssbo | nir_var_mem_global);
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static unsigned
+log_api_atomics(nir_shader *gs, unsigned invocations)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(gs);
+   struct util_dynarray list;
+   util_dynarray_init(&list, NULL);
+   unsigned total = 0;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (!is_api_atomic(intr) || nir_def_is_unused(&intr->def))
+            continue;
+
+         /* Geometry shader instancing is a loop around everything */
+         unsigned loops = 0;
+         for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent)
+            loops += n->type == nir_cf_node_loop;
+
+         unsigned words = intr->def.bit_size == 64 ? 2 : 1;
+         words *= invocations;
+         if (loops > (invocations > 1))
+            words *= GS_LOG_LOOP_ITERATIONS;
+
+         total = MIN2(total + words, GS_LOG_MAX_WORDS);
+         util_dynarray_append(&list, intr);
+      }
+   }
+
+   if (total) {
+      nir_builder b_ = nir_builder_at(nir_before_impl(impl));
+      nir_builder *b = &b_;
+      nir_variable *next =
+         nir_local_variable_create(impl, glsl_uint_type(), "atomic_log_next");
+      nir_store_var(b, next, nir_imm_int(b, 0), 0x1);
+
+      util_dynarray_foreach(&list, nir_intrinsic_instr *, pintr) {
+         nir_intrinsic_instr *intr = *pintr;
+         const bool is_64 = intr->def.bit_size == 64;
+         const unsigned words = is_64 ? 2 : 1;
+         assert(intr->def.num_components == 1 && intr->def.bit_size >= 32);
+
+         b->cursor = nir_before_instr(&intr->instr);
+         nir_def *slot = nir_load_var(b, next);
+         nir_store_var(b, next, nir_iadd_imm(b, slot, words), 0x1);
+
+         nir_def *prim = nir_iadd(
+            b, nir_imul(b, nir_load_instance_id(b), load_geometry_param(b, grid[0])),
+            nir_load_primitive_id(b));
+         nir_def *index = nir_iadd(b, nir_imul_imm(b, prim, total),
+                                   nir_umin_imm(b, slot, total - words));
+         nir_def *addr = nir_iadd(b, load_geometry_param(b, atomic_log),
+                                  nir_u2u64(b, nir_ishl_imm(b, index, 2)));
+
+         nir_def *run = nir_ine_imm(b, nir_load_shader_output_pan(b), 0);
+         nir_push_if(b, run);
+         nir_instr *clone = nir_instr_clone(gs, &intr->instr);
+         nir_builder_instr_insert(b, clone);
+         nir_def *ran = &nir_instr_as_intrinsic(clone)->def;
+         /* A deref store like the ones of the API: store_global is removed
+          * from the main shader. */
+         const glsl_type *type = glsl_vector_type(GLSL_TYPE_UINT, words);
+         nir_deref_instr *entry =
+            nir_build_deref_cast(b, addr, nir_var_mem_global, type, 0);
+         nir_store_deref(b, entry, is_64 ? nir_unpack_64_2x32(b, ran) : ran,
+                         nir_component_mask(words));
+         nir_push_else(b, NULL);
+         nir_def *replay = nir_load_global(b, words, 32, addr, .align_mul = 4);
+         if (is_64)
+            replay = nir_pack_64_2x32(b, replay);
+         nir_pop_if(b, NULL);
+
+         nir_def_replace(&intr->def, nir_if_phi(b, ran, replay));
+      }
+   }
+
+   util_dynarray_fini(&list);
+   nir_progress(total != 0, impl, nir_metadata_none);
+   return total;
+}
+
 bool
 poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
-                  nir_shader **pre_gs, struct poly_gs_info *info)
+                  nir_shader **pre_gs, struct poly_gs_info *info,
+                  bool log_atomics)
 {
+   const unsigned invocations = MAX2(gs->info.gs.invocations, 1);
    /* Lower I/O as assumed by the rest of GS lowering */
    if (gs->xfb_info != NULL) {
       /* Fold constant offset srcs for IO. */
@@ -1278,6 +1401,10 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
       NIR_PASS(_, gs, nir_shader_intrinsics_pass, load_tes_primitive_id,
                nir_metadata_control_flow, NULL);
    }
+
+   /* Uses the raw primitive ID, so after the tessellation case above */
+   const unsigned atomic_log_words =
+      log_atomics ? log_api_atomics(gs, invocations) : 0;
 
    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_gs_inputs,
             nir_metadata_control_flow, NULL);
@@ -1319,6 +1446,7 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
       .xfb = gs->xfb_info != NULL,
       .shape = -1,
       .multistream = gs->info.gs.active_stream_mask & ~1,
+      .atomic_log_words = atomic_log_words,
    };
 
    int static_indices[4] = {0};

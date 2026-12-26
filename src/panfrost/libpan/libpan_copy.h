@@ -10,7 +10,7 @@
 
 /* PANVK_UBO_PUSH (v9): UBO words that draws read from their FAU buffer are
  * copied there by panlib_ubo_gather, at the start of the batch, when the GPU
- * runs it. One entry per 32-bit word. */
+ * runs it. One entry per run of consecutive 32-bit words. */
 #define PANLIB_UBO_GATHER_WG_SIZE 64
 #define PANLIB_UBO_GATHER_WG_COUNT 4
 
@@ -18,6 +18,11 @@
  * buffer it describes, with a bounds check. Otherwise src is the address of
  * the word itself (0: write 0). */
 #define PANLIB_UBO_WORD_FROM_DESC 1
+
+/* Words in the run */
+#define PANLIB_UBO_WORD_COUNT(flags) ((flags) >> 8)
+#define PANLIB_UBO_WORD_COUNT_ONE    (1u << 8)
+#define PANLIB_UBO_WORD_MAX_RUN      16
 
 struct panlib_ubo_word {
    uint64_t src;

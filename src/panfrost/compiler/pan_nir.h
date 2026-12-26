@@ -342,6 +342,8 @@ static_assert(sizeof(struct pan_bi_var_special_flags) == 4, "Must fit in uint32_
 void pan_nir_lower_mediump_io(nir_shader *nir);
 
 bool pan_nir_lower_tex(nir_shader *nir, unsigned arch);
+/* v9, on texture and sampler handles, before pan_postprocess_nir() */
+bool pan_nir_lower_tex_mirror_offset(nir_shader *nir);
 bool pan_nir_lower_image(nir_shader *nir, unsigned arch);
 bool pan_nir_opt_var_tex(nir_shader *nir, unsigned arch);
 
@@ -366,6 +368,7 @@ bool pan_nir_resize_varying_io(nir_shader *nir,
                                struct pan_varying_layout *varying_fmt,
                                const struct pan_varying_layout *varying_layout);
 
+bool pan_nir_widen_coord_loads(nir_shader *nir);
 bool pan_nir_fuse_io_cvt(nir_shader *nir,
                          const struct pan_varying_layout *layout);
 

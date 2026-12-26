@@ -85,6 +85,15 @@ struct panvk_batch {
       void *hdr;
       unsigned job_index;
    } ubo_gather;
+   /* Fragment pilots (struct panvk_pilot_job), queued behind the draws when
+    * the batch is closed: only the fragment job reads what they write. */
+   struct util_dynarray pilots;
+   /* FAU blocks of earlier draws of this batch, for draws that read the same */
+   struct panvk_fs_fau_entry {
+      uint64_t hash[2];
+      uint64_t fau;
+      void *gather;
+   } fs_fau[32];
    uint64_t tiler_vertex_bytes;
 #endif
 };
@@ -99,6 +108,25 @@ struct panvk_cmd_event_op {
    enum panvk_cmd_event_op_type type;
    struct panvk_event *event;
 };
+
+#if PAN_ARCH == 9
+struct panvk_pilot_job {
+   struct pan_ptr job;
+   /* The job that gathers its UBO words, 0: none */
+   unsigned dep;
+};
+#endif
+
+/* Jobs of the vertex/tiler/compute chain, with those queued at the end */
+static inline unsigned
+panvk_batch_job_count(const struct panvk_batch *batch)
+{
+   unsigned count = batch->vtc_jc.job_index;
+#if PAN_ARCH == 9
+   count += util_dynarray_num_elements(&batch->pilots, struct panvk_pilot_job);
+#endif
+   return count;
+}
 
 struct panvk_cmd_buffer {
    struct vk_command_buffer vk;

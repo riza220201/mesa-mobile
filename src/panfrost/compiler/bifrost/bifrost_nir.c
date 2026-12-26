@@ -334,6 +334,11 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
    bool use_kraid = bi_use_kraid(nir, arch);
    nir_variable_mode robust_modes = inputs->robust_modes;
 
+   /* From here on f2f16 is mediump, unless the shader has some already */
+   const bool relaxed_f2f16 = arch == 9 && !use_kraid &&
+                              !bifrost_no_one_lane() &&
+                              !bifrost_nir_has_f2f16(nir);
+
    NIR_PASS(_, nir, nir_opt_shrink_stores, false /* shrink_image_store */);
    bi_optimize_loop(nir, arch, false /* allow_copies */);
 
@@ -421,6 +426,17 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
    if (arch < 9)
       NIR_PASS(_, nir, bifrost_nir_opt_boolean_bitwise);
 
+   if (arch == 9 && !use_kraid) {
+      bool compare = false;
+      NIR_PASS(compare, nir, bifrost_nir_opt_mediump_compare);
+      if (compare) {
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_algebraic_late);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_cse);
+      }
+   }
+
    /* Hoist loop-invariant code out of loops */
    NIR_PASS(_, nir, nir_opt_gcm, false /* value_number */);
    NIR_PASS(_, nir, nir_opt_dce);
@@ -428,6 +444,17 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
    NIR_PASS(_, nir, pan_nir_lower_bool_to_bitsize);
    NIR_PASS(_, nir, nir_lower_alu_width, bi_vectorize_filter, &arch);
    NIR_PASS(_, nir, nir_opt_vectorize, bi_vectorize_filter, &arch);
+
+   if (relaxed_f2f16) {
+      bool one_lane = false;
+      NIR_PASS(one_lane, nir, bifrost_nir_opt_mediump_late);
+      NIR_PASS(one_lane, nir, bifrost_nir_opt_one_lane);
+      if (one_lane) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_cse);
+      }
+   }
 
    /* Prepass to simplify instruction selection */
    bool late_algebraic_progress = true;
@@ -862,6 +889,7 @@ nir_shader_has_local_variables(const nir_shader *nir)
 static bool pan_nir_lower_buf_image_access(nir_shader *nir, unsigned arch);
 static bool pan_nir_lower_texel_buf_oob(nir_shader *nir);
 static bool bi_should_idvs(nir_shader *nir, const struct pan_compile_inputs *inputs);
+static bool bifrost_nir_split_vs_atomics(nir_shader *shader);
 static bool bifrost_nir_lower_vs_atomics(nir_shader *nir);
 static bool bifrost_nir_lower_vs_stores(nir_shader *nir);
 
@@ -911,6 +939,15 @@ bifrost_postprocess_nir(nir_shader *nir,
       NIR_PASS(_, nir, pan_nir_resize_varying_io, &info->varyings.formats,
                inputs->varying_layout ?: &info->varyings.formats);
       NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_in, NULL, NULL);
+      if (gpu_arch == 9 && !getenv("PAN_NO_WIDEN_COORDS")) {
+         /* f2fmp(f2f32(load)) has to be gone to see who wants 32 bits */
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_algebraic);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, pan_nir_widen_coord_loads);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
       NIR_PASS(_, nir, nir_opt_vectorize_io, nir_var_shader_in, false);
 
       if (!inputs->is_blend)
@@ -943,8 +980,13 @@ bifrost_postprocess_nir(nir_shader *nir,
 
       info->vs.idvs = bi_should_idvs(nir, inputs);
 
-      if (info->vs.idvs && nir->info.writes_memory)
-         NIR_PASS(_, nir, bifrost_nir_lower_vs_atomics);
+      bool vs_writes_in_both = false;
+      if (info->vs.idvs && nir->info.writes_memory) {
+         if (inputs->vs_complete_invocations && gpu_arch < 12)
+            vs_writes_in_both = bifrost_nir_split_vs_atomics(nir);
+         else
+            NIR_PASS(_, nir, bifrost_nir_lower_vs_atomics);
+      }
 
       /* PATCH v9: IDVS runs the whole shader twice per vertex, once as the
        * position shader and once as the varying shader. The atomics are made
@@ -953,6 +995,7 @@ bifrost_postprocess_nir(nir_shader *nir,
        * atomic result. Run them in the position shader only.
        * PAN_V9_IDVS_STORES_BOTH=1 keeps the old behaviour (control). */
       if (info->vs.idvs && nir->info.writes_memory && gpu_arch < 13 &&
+          !vs_writes_in_both &&
           !pan_env_flag("PAN_V9_IDVS_STORES_BOTH"))
          NIR_PASS(_, nir, bifrost_nir_lower_vs_stores);
 
@@ -1459,6 +1502,112 @@ bifrost_nir_lower_vs_atomics(nir_shader *shader)
                                      nir_metadata_none, NULL);
 }
 
+static bool
+bifrost_is_vs_atomic(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Whether the varying shader needs this value: follows it through ALU, phis,
+ * loads and textures. Anything not understood, and control flow, counts. */
+static bool
+bifrost_def_reaches_varying(nir_def *def, struct set *visited)
+{
+   if (_mesa_set_search(visited, def))
+      return false;
+   _mesa_set_add(visited, def);
+
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
+         return true;
+
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(use);
+         if (intr->intrinsic == nir_intrinsic_store_output ||
+             intr->intrinsic == nir_intrinsic_store_per_view_output) {
+            nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            if (va_shader_output_from_loc(sem.location) == VA_SHADER_OUTPUT_VARY)
+               return true;
+            continue;
+         }
+         if (bifrost_is_vs_store(intr))
+            continue;
+      }
+
+      nir_def *next = nir_instr_def(use);
+      if (!next || bifrost_def_reaches_varying(next, visited))
+         return true;
+   }
+   return false;
+}
+
+/* See pan_compile_inputs::vs_complete_invocations. Returns true when the
+ * memory writes stay in both stages. */
+static bool
+bifrost_nir_split_vs_atomics(nir_shader *shader)
+{
+   assert(shader->info.stage == MESA_SHADER_VERTEX);
+
+   /* The phis of unused results are not uses */
+   NIR_PASS(_, shader, nir_opt_dce);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   struct util_dynarray atomics;
+   util_dynarray_init(&atomics, NULL);
+   struct set *visited = _mesa_pointer_set_create(NULL);
+   bool in_varying = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic ||
+             !bifrost_is_vs_atomic(nir_instr_as_intrinsic(instr)))
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         util_dynarray_append(&atomics, intr);
+         in_varying |= bifrost_def_reaches_varying(&intr->def, visited);
+      }
+   }
+   _mesa_set_destroy(visited, NULL);
+
+   if (!in_varying) {
+      util_dynarray_foreach(&atomics, nir_intrinsic_instr *, pintr) {
+         nir_intrinsic_instr *intr = *pintr;
+         nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
+         /* Zero, not undef: the backend cannot take an undef phi source. */
+         nir_def *zero =
+            nir_imm_zero(&b, intr->def.num_components, intr->def.bit_size);
+         nir_def *shader_output = nir_load_shader_output_pan(&b);
+         nir_push_if(&b, nir_i2b(&b, nir_iand_imm(&b, shader_output,
+                                                  VA_SHADER_OUTPUT_POSITION_BIT)));
+         nir_instr *clone = nir_instr_clone(shader, &intr->instr);
+         nir_builder_instr_insert(&b, clone);
+         nir_pop_if(&b, NULL);
+         nir_def *res =
+            nir_if_phi(&b, &nir_instr_as_intrinsic(clone)->def, zero);
+         nir_def_replace(&intr->def, res);
+      }
+   }
+
+   bool progress = !in_varying &&
+      util_dynarray_num_elements(&atomics, nir_intrinsic_instr *) > 0;
+   util_dynarray_fini(&atomics);
+   nir_progress(progress, impl, nir_metadata_none);
+   return in_varying;
+}
+
 /* This creates the inital rough shape of a unified IDVS shader:
  *
  * %0 = @load_shader_output_pan
@@ -1742,6 +1891,9 @@ bifrost_compile_shader_nir(nir_shader *nir,
    info->fau.max = PAN_MAX_PUSH;
    info->fau.reserved = inputs->fau.reserved;
    info->fau.count = inputs->fau.reserved;
+
+   for (unsigned i = inputs->fau.movable.start; i < inputs->fau.movable.end; ++i)
+      info->fau.words[i].relocation = (struct pan_ubo_relocation){.offset = i};
 
    bi_optimize_late(nir, arch, info, inputs);
 

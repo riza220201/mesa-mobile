@@ -384,7 +384,7 @@ bi_opt_reorder_push(bi_context *ctx)
    /* Ordering is a permutation. Invert it for O(1) lookup. */
    unsigned old_to_new[PAN_MAX_PUSH] = {0};
 
-   for (unsigned i = 0; i < push_offset; ++i) {
+   for (unsigned i = 0; i < ARRAY_SIZE(old_to_new); ++i) {
       old_to_new[i] = i;
    }
 

@@ -117,9 +117,38 @@ fork itself — upstream Mesa 27.0.0-devel plus the patches described below.
   (including at 1920×1080), and the camera service records stabilised 1080p at
   29.9 fps with the library bound. AFBC or tiled YUV is refused, not
   misrendered.
-- **13,519 VK-CTS cases on the final code: 7,366 pass, 0 crash, 6,022 skip, and
-  the 131 failures are all pre-existing** (they fail the same way on the ROM's
-  PanVK), with a clean kernel log.
+- **The 131 old VK-CTS failures are fixed.** They were not pre-existing after
+  all: mirrored texel offsets wider than the mip level (129 cases, the blob
+  shares the fault and our shaders now correct it), atomic results lost between
+  a vertex shader and a varying (2), and two older finds (atomics in geometry
+  shaders, transform feedback of indexed draws, restarts and overruns). On the
+  fixed code the 13,519 cases are **7,497 pass, 0 fail, 6,022 skip** and the
+  23,395 geometry / tessellation / feedback cases **8,564 pass, 0 fail, 14,831
+  skip**, with a clean kernel log.
+- **Two texture bugs that every ROM since Build 15 carried are fixed.**
+  `texture(s, uv).a` / `.g` / `.b` returned red when the coordinate is the
+  shader's first varying, and texture fetches landed at a garbage position when
+  the shader's only other varying is flat (half a pixel off with
+  `interpolateAt*`). Both were our own regressions from 12-14, both are fixed
+  in this tree, and neither is in any ROM yet (the probes `texmask` and
+  `fetchpos` fail on the installed Build 19 and pass here; the GLES mustpass
+  never saw either).
+- **16-bit shaders and pilot shaders, and where they leave performance.**
+  RelaxedPrecision math, temporaries, texture results, linked varyings, selects
+  and BLEND colours compile to 16-bit Valhall code (with a race fixed: a
+  varying load now waits for a fused texture fetch in front of it), and what
+  only depends on uniforms is computed once per draw by a one-thread compute
+  job instead of per pixel. On Bleach: Soul Resonance's 265 fragment shaders
+  this is 86,504 → 66,566 instructions, and against the blob's own estimates
+  FMA 1.45× → 1.13×, CVT 2.35× → 1.76×, SFU 1.98× → 1.27×; the picture stays
+  at the blob's (mean pixel error 0.00969). On the phone, the school-roof spot
+  in Bleach runs **42.6 fps** (fork at the last public snapshot: 40.4, the blob
+  r54p1 45.0), ZZZ sits at its 30 fps cap, and the whole system runs on this
+  tree through the `rs4-mesa` module. ZZZ's extra compute work is the game's
+  own (96 dispatches per frame against the blob's 64: it picks more effects
+  from what the driver advertises). A Full-LTO, both-ABI handoff candidate is
+  gated (491,583 CTS results without a regression) and awaiting a long play
+  session before it goes into a ROM.
 
 ## What is patched
 
@@ -336,6 +365,41 @@ On top of Mesa 27.0.0-devel (the tree in this repository):
   Outlanders' village: 14.7 fps with 38 ms of driver CPU per frame, now 29.8
   fps with 8.5 ms (the blob: 29.8 fps, 8 ms); 17 minutes of play including a
   hunt showed no return of the growth.
+- **`panvk/v9: cut compute jobs into tasks that fill warps and cores`**
+  (`pan_split_dispatch_v9()`): a Vulkan dispatch ran one workgroup per warp and
+  the GL driver one core. Compute probes run 1.2–70× faster with the same
+  results and ZZZ drops 31.4 → 30.7 M GPU cycles per frame.
+- **`panvk/v9: link the varyings of vertex and fragment shaders`**: PanVK now
+  links the two stages, so a fragment shader's varyings are laid out to match
+  the vertex shader's: Bleach 38.1 → 40.1 fps at the same picture.
+- **`panvk/v9: implement vkCmdEndRendering2KHR`** (advertised, not implemented
+  on v9: its 15 cases crashed) and **`panvk/v9: give vertex shaders their view
+  index`** (`gl_ViewIndex` in a vertex shader was garbage; the multiview group
+  goes 234 bad cases → 65, none worse).
+- **`panvk/v9: keep up to 112 uniform words in registers`** (was 32): Bleach
+  33.4 → 38.2 fps with the same pixels, and **`panvk/v9: do not cut render
+  passes that fit in the tiler heap`**: Bleach 24.3 → 33.3 fps. Together with
+  the varying link and the 16-bit/pilot work above these take Bleach from
+  24.3 to 42.6 fps on the same spot of the same build of the game.
+- **`pan/bi: 16-bit and pilot-shader compiler work`** (all on v9, each behind
+  a `PANVK_V9_NO_*` / `PAN_NO_*` switch): texture coordinates stay at 32 bits,
+  mediump comparisons run in 16 bits, RelaxedPrecision math, temporaries,
+  texture results and linked varyings compile to 16 bits, a mediump math that
+  fills one lane stays in 32 bits, selects avoid the slow SFU `MUX`, BLEND
+  takes mediump colours in 16 bits, `nir_opt_preamble` lets a driver keep
+  instructions out of the preamble, and the pilot pass hoists what only
+  depends on uniforms into a one-thread compute job per draw. Also fixed on
+  the way: a varying load that did not wait for a fused texture fetch in front
+  of it (random wrong half quads with 16-bit math), a stack overflow in the
+  compiler (both results of a `TEX_DUAL` split across a spill boundary), a
+  16/32-bit mix-up behind a geometry shader, stale NIR metadata after the
+  uniform preprocessing, and a tessellation evaluation shader that needed more
+  than one variant.
+- **Vulkan/GL fixes of the same weeks**: texel offsets with
+  `GL_MIRRORED_REPEAT` (Vulkan and GL), transform feedback of indexed draws,
+  primitive restarts, overruns and indirect draws, the atomics of vertex and
+  geometry shaders, `vkCmdEndRendering2KHR`, `gl_ViewIndex` in vertex shaders,
+  and a geometry shader's outputs numbered without holes.
 - **`pan/compiler: make loop exits that cannot change unconditional`**: a loop
   whose only exit tests a value that is invariant in the loop leaves in its
   first iteration or never, and without side effects in the loop the endless

@@ -1467,3 +1467,344 @@ pan_nir_opt_var_tex(nir_shader *nir, unsigned arch)
       return false;
    }
 }
+
+/* Mali-G57 (v9): texel offsets with the MIRRORED_REPEAT address mode.
+ *
+ * The texture unit reduces the offset modulo the level size w, but a mirrored
+ * image repeats every 2 * w. Whenever trunc(offset / w) is odd the texel comes
+ * from the wrong half of the period (measured for every offset in [-8, 7] and
+ * w in 1..16, see mesa-mobile tools/probes/vkmirroff.c; Arm's r54p1 driver
+ * returns the same wrong texels). Offsets of -1..1, and levels wider than the
+ * offset, are never affected, nor is any other address mode.
+ *
+ * Adding 1.0 to the normalized coordinate moves the lookup by exactly w texels
+ * at any level, i.e. it flips the half. So the shader looks at the address
+ * modes in the sampler descriptor and, only for MIRRORED_REPEAT, works out the
+ * level the hardware is going to use and shifts the coordinate where the
+ * quotient is odd. With trilinear filtering the two levels can need different
+ * shifts; they are then sampled one by one and blended here.
+ *
+ * Known limitation: in that last case a sampler minLod/maxLod with a fraction
+ * between the two levels still clamps the two separate lookups.
+ */
+#define VA_SAMPLER_W0_MINIFY_NEAREST (1u << 27)
+#define VA_SAMPLER_W0_MAGNIFY_NEAREST (1u << 28)
+#define VA_WRAP_MODE_MIRRORED_REPEAT 12
+#define VA_MIPMAP_MODE_PERFORMANCE_TRILINEAR 2
+
+/* Components whose offset can reach a neighbouring period on some level */
+static unsigned
+mirror_offset_mask(nir_tex_instr *tex)
+{
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_txd:
+   case nir_texop_tg4:
+      break;
+   default:
+      return 0;
+   }
+
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
+       tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+       tex->sampler_dim != GLSL_SAMPLER_DIM_3D)
+      return 0;
+
+   nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
+   if (!offset)
+      return 0;
+
+   unsigned mask = 0;
+   for (unsigned i = 0; i < offset->num_components; i++) {
+      nir_scalar s = nir_scalar_resolved(offset, i);
+      if (!nir_scalar_is_const(s) || nir_scalar_as_int(s) > 1 ||
+          nir_scalar_as_int(s) < -1)
+         mask |= BITFIELD_BIT(i);
+   }
+   return mask;
+}
+
+/* trunc(offset / w) is odd */
+static nir_def *
+mirror_offset_is_odd(nir_builder *b, nir_def *offset, unsigned c, nir_def *w)
+{
+   nir_scalar s = nir_scalar_resolved(offset, c);
+
+   if (nir_scalar_is_const(s)) {
+      const uint64_t o = llabs((long long)nir_scalar_as_int(s));
+      if (o < 31) {
+         uint32_t odd = 0;
+         for (unsigned i = 1; i <= o; i++) {
+            if ((o / i) & 1)
+               odd |= BITFIELD_BIT(i);
+         }
+         return nir_i2b(b, nir_iand_imm(b, nir_ushr(b, nir_imm_int(b, odd),
+                                                    nir_umin_imm(b, w, 31)), 1));
+      }
+   }
+
+   /* The offset is small, so half a texel of margin makes this exact. */
+   nir_def *o = nir_iabs(b, nir_i2i32(b, nir_channel(b, offset, c)));
+   nir_def *q = nir_fmul(b, nir_fadd_imm(b, nir_i2f32(b, o), 0.5),
+                         nir_frcp(b, nir_i2f32(b, w)));
+   return nir_i2b(b, nir_iand_imm(b, nir_f2i32(b, q), 1));
+}
+
+static nir_def *
+mirror_offset_shift(nir_builder *b, nir_def *offset, nir_def *is_mirrored[3],
+                    nir_def *size, nir_def *level, unsigned dims,
+                    unsigned coord_bits)
+{
+   nir_def *shift[3];
+   for (unsigned i = 0; i < dims; i++) {
+      if (!is_mirrored[i]) {
+         shift[i] = nir_imm_floatN_t(b, 0.0, coord_bits);
+         continue;
+      }
+      nir_def *w = nir_umax_imm(b, nir_ushr(b, nir_channel(b, size, i), level), 1);
+      nir_def *odd = nir_iand(b, is_mirrored[i],
+                              mirror_offset_is_odd(b, offset, i, w));
+      shift[i] = nir_b2fN(b, odd, coord_bits);
+   }
+   return nir_vec(b, shift, dims);
+}
+
+static nir_def *
+mirror_offset_coord(nir_builder *b, nir_def *coord, nir_def *shift)
+{
+   nir_def *comps[4];
+   for (unsigned i = 0; i < coord->num_components; i++) {
+      comps[i] = nir_channel(b, coord, i);
+      if (i < shift->num_components)
+         comps[i] = nir_fadd(b, comps[i], nir_channel(b, shift, i));
+   }
+   return nir_vec(b, comps, coord->num_components);
+}
+
+static nir_def *
+mirror_offset_clone(nir_builder *b, nir_tex_instr *tex, nir_def *coord)
+{
+   nir_tex_instr *c = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   nir_builder_instr_insert(b, &c->instr);
+   nir_src_rewrite(&c->src[nir_tex_instr_src_index(c, nir_tex_src_coord)].src,
+                   coord);
+   return &c->def;
+}
+
+/* The same lookup at an explicit level */
+static nir_def *
+mirror_offset_txl(nir_builder *b, nir_tex_instr *tex, nir_def *coord,
+                  nir_def *lod)
+{
+   nir_tex_instr *t = nir_tex_instr_create(b->shader, tex->num_srcs + 1);
+   t->op = nir_texop_txl;
+   t->sampler_dim = tex->sampler_dim;
+   t->is_array = tex->is_array;
+   t->is_shadow = tex->is_shadow;
+   t->is_new_style_shadow = tex->is_new_style_shadow;
+   t->coord_components = tex->coord_components;
+   t->dest_type = tex->dest_type;
+   t->texture_index = tex->texture_index;
+   t->sampler_index = tex->sampler_index;
+
+   unsigned n = 0;
+   for (unsigned i = 0; i < tex->num_srcs; i++) {
+      switch (tex->src[i].src_type) {
+      case nir_tex_src_lod:
+      case nir_tex_src_bias:
+      case nir_tex_src_min_lod:
+      case nir_tex_src_ddx:
+      case nir_tex_src_ddy:
+         break;
+      case nir_tex_src_coord:
+         t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+         break;
+      default:
+         t->src[n++] = nir_tex_src_for_ssa(tex->src[i].src_type,
+                                           tex->src[i].src.ssa);
+         break;
+      }
+   }
+   t->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+   t->num_srcs = n;
+
+   nir_def_init(&t->instr, &t->def, tex->def.num_components, tex->def.bit_size);
+   nir_builder_instr_insert(b, &t->instr);
+   return &t->def;
+}
+
+static bool
+lower_tex_mirror_offset(nir_builder *b, nir_tex_instr *tex, unsigned mask)
+{
+   nir_def *tex_h = nir_get_tex_src(tex, nir_tex_src_texture_handle);
+   nir_def *samp_h = nir_get_tex_src(tex, nir_tex_src_sampler_handle);
+   nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
+   nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
+   if (!tex_h || !samp_h || !coord)
+      return false;
+
+   const unsigned dims = tex->coord_components - tex->is_array;
+   assert(dims <= 3 && offset->num_components == dims);
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *w0 = pan_nir_load_va_desc(b, 1, 32, samp_h, 0);
+   nir_def *is_mirrored[3] = {NULL, NULL, NULL};
+   nir_def *any = NULL;
+   u_foreach_bit(i, mask) {
+      /* Wrap mode S, T, R */
+      static const unsigned wrap_shift[3] = {16, 12, 8};
+      is_mirrored[i] =
+         nir_ieq_imm(b, nir_ubitfield_extract_imm(b, w0, wrap_shift[i], 4),
+                     VA_WRAP_MODE_MIRRORED_REPEAT);
+      any = any ? nir_ior(b, any, is_mirrored[i]) : is_mirrored[i];
+   }
+
+   nir_if *nif = nir_push_if(b, any);
+   nir_def *res;
+   nir_def *size = pan_nir_load_va_tex_size(b, tex_h, tex->sampler_dim,
+                                            tex->is_array);
+
+   if (tex->op == nir_texop_tg4) {
+      nir_def *shift = mirror_offset_shift(b, offset, is_mirrored, size,
+                                           nir_imm_int(b, 0), dims,
+                                           coord->bit_size);
+      res = mirror_offset_clone(b, tex, mirror_offset_coord(b, coord, shift));
+   } else {
+      nir_def *w12 = pan_nir_load_va_desc(b, 2, 32, samp_h, 4);
+      nir_def *w1 = nir_channel(b, w12, 0);
+      nir_def *bias =
+         nir_ibitfield_extract_imm(b, nir_channel(b, w12, 1), 0, 16);
+
+      /* Level of detail in the 8.8 fixed point of the hardware, the way
+       * va_lower_lod() and va_lower_tex() get it. */
+      nir_def *lod;
+      nir_def *src_lod = nir_get_tex_src(tex, nir_tex_src_lod);
+      nir_def *src_bias = nir_get_tex_src(tex, nir_tex_src_bias);
+      nir_def *src_min = nir_get_tex_src(tex, nir_tex_src_min_lod);
+      nir_def *ddx = nir_get_tex_src(tex, nir_tex_src_ddx);
+      if (src_lod) {
+         lod = nir_iadd(b, nir_i2i32(b, build_sfixed_8_8(b, src_lod)), bias);
+      } else if (ddx) {
+         nir_def *desc = build_va_gradient_desc(
+            b, va_tex_handle(b, tex_h, samp_h), tex->sampler_dim, ddx,
+            nir_get_tex_src(tex, nir_tex_src_ddy));
+         lod = nir_iadd(b, nir_ibitfield_extract_imm(b, nir_channel(b, desc, 0),
+                                                     0, 16), bias);
+      } else {
+         nir_def *q = nir_build_tex(b, nir_texop_lod, .dim = tex->sampler_dim,
+                                    .texture_handle = tex_h,
+                                    .sampler_handle = samp_h,
+                                    .coord = nir_trim_vector(b, coord, dims));
+         lod = nir_f2i32(b, nir_fmul_imm(b, nir_channel(b, q, 1), 256.0));
+         if (src_bias)
+            lod = nir_iadd(b, lod, nir_i2i32(b, build_sfixed_8_8(b, src_bias)));
+      }
+      if (src_min)
+         lod = nir_imax(b, lod, nir_i2i32(b, build_sfixed_8_8(b, src_min)));
+
+      nir_def *last = nir_ishl_imm(
+         b, nir_iadd_imm(b, pan_nir_load_va_tex_levels(b, tex_h), -1), 8);
+      nir_def *min_lod = nir_ubitfield_extract_imm(b, w1, 0, 13);
+      nir_def *max_lod = nir_ubitfield_extract_imm(b, w1, 16, 13);
+      lod = nir_imin(b, nir_imax(b, lod, min_lod), nir_imin(b, max_lod, last));
+
+      nir_def *trilinear =
+         nir_uge_imm(b, nir_ushr_imm(b, w0, 30),
+                     VA_MIPMAP_MODE_PERFORMANCE_TRILINEAR);
+      /* Nearest is ceil(lod + 0.5) - 1 */
+      nir_def *level0 = nir_ushr_imm(
+         b, nir_bcsel(b, trilinear, lod, nir_iadd_imm(b, lod, 127)), 8);
+      nir_def *shift0 = mirror_offset_shift(b, offset, is_mirrored, size,
+                                            level0, dims, coord->bit_size);
+      nir_def *coord0 = mirror_offset_coord(b, coord, shift0);
+
+      if (nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
+          !tex->is_sparse) {
+         nir_def *frac = nir_iand_imm(b, lod, 0xff);
+         nir_def *level1 = nir_iadd_imm(b, level0, 1);
+         nir_def *shift1 = mirror_offset_shift(b, offset, is_mirrored, size,
+                                               level1, dims, coord->bit_size);
+         nir_def *split = nir_iand(
+            b, nir_iand(b, trilinear, nir_ine_imm(b, frac, 0)),
+            nir_bany(b, nir_fneu(b, shift0, shift1)));
+
+         nir_if *split_if = nir_push_if(b, split);
+         /* The hardware adds the sampler bias again. Exactly level 0 would
+          * select the magnification filter: when the two filters differ, stay
+          * one step above. */
+         nir_def *lod0 = nir_ishl_imm(b, level0, 8);
+         nir_def *filters = nir_iand_imm(b, w0, VA_SAMPLER_W0_MINIFY_NEAREST |
+                                                VA_SAMPLER_W0_MAGNIFY_NEAREST);
+         nir_def *differ =
+            nir_iand(b, nir_ine_imm(b, filters, 0),
+                     nir_ine_imm(b, filters, VA_SAMPLER_W0_MINIFY_NEAREST |
+                                             VA_SAMPLER_W0_MAGNIFY_NEAREST));
+         lod0 = nir_bcsel(b, nir_iand(b, differ, nir_ieq_imm(b, level0, 0)),
+                          nir_imm_int(b, 1), lod0);
+         nir_def *lod1 = nir_ishl_imm(b, level1, 8);
+         lod0 = nir_fmul_imm(b, nir_i2f32(b, nir_isub(b, lod0, bias)), 1.0 / 256.0);
+         lod1 = nir_fmul_imm(b, nir_i2f32(b, nir_isub(b, lod1, bias)), 1.0 / 256.0);
+
+         nir_def *t0 = mirror_offset_txl(b, tex, coord0, lod0);
+         nir_def *t1 = mirror_offset_txl(
+            b, tex, mirror_offset_coord(b, coord, shift1), lod1);
+         nir_def *f = nir_f2fN(b, nir_fmul_imm(b, nir_i2f32(b, frac), 1.0 / 256.0),
+                               t0->bit_size);
+         nir_def *blend = nir_fadd(b, t0, nir_fmul(b, nir_fsub(b, t1, t0), f));
+
+         nir_push_else(b, split_if);
+         nir_def *one = mirror_offset_clone(b, tex, coord0);
+         nir_pop_if(b, split_if);
+         res = nir_if_phi(b, blend, one);
+      } else {
+         res = mirror_offset_clone(b, tex, coord0);
+      }
+   }
+
+   nir_push_else(b, nif);
+   nir_instr_remove(&tex->instr);
+   nir_builder_instr_insert(b, &tex->instr);
+   nir_pop_if(b, nif);
+
+   nir_def *phi = nir_if_phi(b, res, &tex->def);
+   nir_foreach_use_including_if_safe(src, &tex->def) {
+      if (!nir_src_is_if(src) && nir_src_use_instr(src) == nir_def_instr(phi))
+         continue;
+      nir_src_rewrite(src, phi);
+   }
+   return true;
+}
+
+bool
+pan_nir_lower_tex_mirror_offset(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      struct util_dynarray list;
+      util_dynarray_init(&list, NULL);
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                mirror_offset_mask(nir_instr_as_tex(instr)))
+               util_dynarray_append(&list, nir_instr_as_tex(instr));
+         }
+      }
+
+      bool impl_progress = false;
+      nir_builder b = nir_builder_create(impl);
+      util_dynarray_foreach(&list, nir_tex_instr *, tex) {
+         impl_progress |=
+            lower_tex_mirror_offset(&b, *tex, mirror_offset_mask(*tex));
+      }
+      util_dynarray_fini(&list);
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+
+   return progress;
+}

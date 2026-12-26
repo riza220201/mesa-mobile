@@ -244,7 +244,7 @@ panvk_per_arch(cmd_cond_render_begin)(struct panvk_cmd_buffer *cmdbuf)
       return;
 
    if (cmdbuf->cur_batch &&
-       cmdbuf->cur_batch->vtc_jc.job_index + 32 >= UINT16_MAX)
+       panvk_batch_job_count(cmdbuf->cur_batch) + 32 >= UINT16_MAX)
       panvk_per_arch(cmd_close_batch)(cmdbuf);
    if (cmdbuf->cur_batch)
       panvk_ubo_gather_close(cmdbuf, cmdbuf->cur_batch);
@@ -322,6 +322,7 @@ panvk_destroy_batch(struct panvk_cmd_buffer *cmdbuf, struct panvk_batch *batch)
    util_dynarray_fini(&batch->event_ops);
 #if PAN_ARCH == 9
    util_dynarray_fini(&batch->ubo_gather.words);
+   util_dynarray_fini(&batch->pilots);
    util_dynarray_fini(&batch->vertex_jobs);
 #endif
    vk_free(&cmdbuf->vk.pool->alloc, batch);
@@ -349,6 +350,12 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
 
 #if PAN_ARCH == 9
    panvk_cond_render_close(cmdbuf);
+   util_dynarray_foreach(&batch->pilots, struct panvk_pilot_job, p) {
+      util_dynarray_append(&batch->jobs, p->job.cpu);
+      pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, false, false, 0,
+                     p->dep, &p->job, false);
+   }
+   util_dynarray_clear(&batch->pilots);
    panvk_ubo_gather_close(cmdbuf, batch);
 #endif
 
@@ -735,6 +742,7 @@ panvk_alloc_batch(struct panvk_cmd_buffer *cmdbuf)
    batch->sync_epoch = cmdbuf->state.sync_epoch;
 #if PAN_ARCH == 9
    batch->ubo_gather.words = UTIL_DYNARRAY_INIT;
+   batch->pilots = UTIL_DYNARRAY_INIT;
    batch->vertex_jobs = UTIL_DYNARRAY_INIT;
 #endif
 #if PAN_ARCH >= 9

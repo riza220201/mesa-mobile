@@ -204,6 +204,20 @@ cmd_dispatch_impl(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *i
    if (!job.gpu)
       return;
 
+   /* Several workgroups per task, merged into full warps where the shader
+    * allows it. PANVK_V9_NO_WG_MERGE=1 goes back to one workgroup per task and
+    * per warp (control). */
+   const bool split = !pan_env_flag("PANVK_V9_NO_WG_MERGE");
+   unsigned task_axis = MALI_TASK_AXIS_X, task_increment = 1;
+   if (split) {
+      const struct panvk_physical_device *phys_dev =
+         to_panvk_physical_device(cmdbuf->vk.base.device->physical);
+
+      pan_split_dispatch_v9(&cs->cs.local_size, indirect ? NULL : &wg_count,
+                            &phys_dev->kmod.dev->props, &task_axis,
+                            &task_increment);
+   }
+
    /* PATCH v9: satu section PAYLOAD flat, ganti INVOCATION+PARAMETERS+DRAW
     * terpisah ala Bifrost. */
    pan_section_pack(job.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
@@ -213,6 +227,10 @@ cmd_dispatch_impl(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *i
       cfg.workgroup_count_x = wg_count.x;
       cfg.workgroup_count_y = wg_count.y;
       cfg.workgroup_count_z = wg_count.z;
+      cfg.allow_merging_workgroups =
+         split && cs->info.cs.allow_merging_workgroups;
+      cfg.task_axis = task_axis;
+      cfg.task_increment = task_increment;
 
       cfg.compute.resources = cs_desc_state->res_table;
       cfg.compute.shader = panvk_priv_mem_dev_addr(cs->spd);

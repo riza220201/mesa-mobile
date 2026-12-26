@@ -160,12 +160,15 @@ bi_cache_collect(bi_builder *b, bi_index dst, bi_index *s, unsigned n)
  * Splits an n-component vector (vec) into n scalar destinations (dests) using a
  * split pseudo-instruction.
  *
- * Pre-condition: dests is filled with bi_null().
+ * Pre-condition: dests has room for n and is filled with bi_null(). Up to 4,
+ * or 8 for the two results of a TEX_DUAL.
  */
+#define BI_MAX_SPLIT 8
+
 static void
-bi_emit_split_i32(bi_builder *b, bi_index dests[4], bi_index vec, unsigned n)
+bi_emit_split_i32(bi_builder *b, bi_index *dests, bi_index vec, unsigned n)
 {
-   assert(n <= 4);
+   assert(n <= BI_MAX_SPLIT);
    /* Setup the destinations */
    for (unsigned i = 0; i < n; ++i) {
       dests[i] = bi_temp(b->shader);
@@ -185,7 +188,9 @@ bi_emit_split_i32(bi_builder *b, bi_index dests[4], bi_index vec, unsigned n)
 static void
 bi_emit_cached_split_i32(bi_builder *b, bi_index vec, unsigned n)
 {
-   bi_index dests[4] = {bi_null(), bi_null(), bi_null(), bi_null()};
+   bi_index dests[BI_MAX_SPLIT];
+   for (unsigned i = 0; i < BI_MAX_SPLIT; ++i)
+      dests[i] = bi_null();
    bi_emit_split_i32(b, dests, vec, n);
    bi_cache_collect(b, vec, dests, n);
 }
@@ -2940,6 +2945,15 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
 
    case nir_op_bcsel_pan:
       assert(sz <= 32);
+
+      /* Only the lower lane of a 16-bit scalar is read. Without swizzles, MUX
+       * (SFU on Valhall) can become CSEL (CVT, four times the throughput). */
+      if (b->shader->arch == 9 && sz == 16 && comps == 1 &&
+          s0.swizzle == BI_SWIZZLE_H00 && s1.swizzle == BI_SWIZZLE_H00 &&
+          s2.swizzle == BI_SWIZZLE_H00) {
+         s0.swizzle = s1.swizzle = s2.swizzle = BI_SWIZZLE_H01;
+      }
+
       bi_mux_to(b, sz, dst, s2, s1, s0, BI_MUX_INT_ZERO);
       break;
 
@@ -4477,8 +4491,14 @@ bi_compile_variant_nir(nir_shader *nir,
       bi_opt_dce(ctx, false);
       bi_opt_cse(ctx);
       bi_opt_dce(ctx, false);
-      if (ctx->inputs->fau.pushable_ubos)
+      if (ctx->inputs->fau.movable.end > ctx->inputs->fau.movable.start) {
+         assert(!ctx->inputs->fau.pushable_ubos);
+         ctx->ubo_reloc.start = ctx->inputs->fau.movable.start;
+         ctx->ubo_reloc.end = ctx->inputs->fau.movable.end;
          bi_opt_reorder_push(ctx);
+      } else if (ctx->inputs->fau.pushable_ubos) {
+         bi_opt_reorder_push(ctx);
+      }
       bi_validate(ctx, "Optimization passes");
    }
 
@@ -4486,6 +4506,8 @@ bi_compile_variant_nir(nir_shader *nir,
    bi_lower_mkvec_swz(ctx);
 
    if (ctx->arch >= 9) {
+      if (ctx->arch == 9)
+         va_opt_mux_condition(ctx);
       va_lower_isel(ctx);
       va_optimize(ctx);
 
@@ -4597,7 +4619,7 @@ bi_compile_variant_nir(nir_shader *nir,
     * schedule order (the DAG scheduler treats a RETRIEVE and a STORE as
     * independent, so chaining before scheduling lets them swap and the
     * RETRIEVE read a position nobody stored — 1,514 dEQP fails, session 23).
-    * Also after mod_prop_backward, so the fused fetch's own mode is fixed. */
+    * The fused fetches get their mode here as well. */
    if (ctx->arch >= 9)
       bi_opt_var_position_chain(ctx);
 

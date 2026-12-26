@@ -574,6 +574,14 @@ GENX(jm_launch_grid)(struct panfrost_batch *batch,
 #else
    struct panfrost_context *ctx = batch->ctx;
    struct panfrost_compiled_shader *cs = ctx->prog[MESA_SHADER_COMPUTE];
+   const struct pan_compute_dim local_size = {info->block[0], info->block[1],
+                                              info->block[2]};
+   const struct pan_compute_dim wg_count = {num_wg[0], num_wg[1], num_wg[2]};
+   unsigned task_axis, task_increment;
+
+   pan_split_dispatch_v9(&local_size, info->indirect ? NULL : &wg_count,
+                         &pan_device(ctx->base.screen)->kmod.dev->props,
+                         &task_axis, &task_increment);
 
    pan_section_pack(t.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
       cfg.workgroup_size_x = info->block[0];
@@ -596,8 +604,8 @@ GENX(jm_launch_grid)(struct panfrost_batch *batch,
       cfg.allow_merging_workgroups = cs->info.cs.allow_merging_workgroups &&
                                      (info->variable_shared_mem == 0);
 
-      cfg.task_increment = 1;
-      cfg.task_axis = MALI_TASK_AXIS_Z;
+      cfg.task_increment = task_increment;
+      cfg.task_axis = task_axis;
    }
 #endif
 

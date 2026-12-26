@@ -392,8 +392,10 @@ pan_fixed_varying_mask(nir_shader *nir)
 {
    uint64_t mask = 0;
 
+   /* PATCH: a TES that feeds the fragment shader is narrowed as well */
    assert(nir->info.stage == MESA_SHADER_FRAGMENT ||
-          nir->info.stage == MESA_SHADER_VERTEX);
+          nir->info.stage == MESA_SHADER_VERTEX ||
+          nir->info.stage == MESA_SHADER_TESS_EVAL);
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    assert(impl);
@@ -497,6 +499,12 @@ pan_nir_lower_mediump_io(nir_shader *nir)
       modes = nir_var_shader_out;
       break;
    case MESA_SHADER_FRAGMENT:
+      /* PATCH: a geometry shader keeps 32-bit outputs while it is linked.
+       * With 16-bit inputs here nir_opt_varyings() mixed the two sizes when it
+       * moved code between the stages (invalid NIR: dEQP shaders.linkage.es31.
+       * geometry.varying.rules.output_different_precision). */
+      if (nir->info.prev_stage == MESA_SHADER_GEOMETRY)
+         return;
       modes = nir_var_shader_in;
       break;
    case MESA_SHADER_TESS_EVAL:

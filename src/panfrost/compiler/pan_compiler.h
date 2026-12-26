@@ -37,6 +37,14 @@ struct pan_compile_inputs {
    const struct pan_model *model;
    bool is_blend, is_blit;
    bool no_idvs;
+
+   /* Before v12: an IDVS vertex shader runs as a position and as a varying
+    * shader. When a varying depends on the result of an atomic, let both do
+    * all the memory writes, as two complete invocations: the API allows more
+    * invocations than vertices, but not an invocation that misses some of its
+    * writes or a vertex without any (the varying shader does not run for
+    * culled primitives). Otherwise the position shader does all of them. */
+   bool vs_complete_invocations;
    uint32_t view_mask;
 
    /* Number of colour buffers gl_FragColor broadcasts to.  Only useful for
@@ -61,6 +69,12 @@ struct pan_compile_inputs {
    struct {
       /* Driver-reserved range at the start of the FAU */
       uint32_t reserved;
+      /* Words of the driver range that the backend may put in another order,
+       * so that uniforms used together end up in one 64-bit slot (v9). The
+       * relocation of word i then has the old index in .offset. */
+      struct {
+         uint32_t start, end;
+      } movable;
       /* Mask of UBOs that may be moved to push constants */
       uint32_t pushable_ubos;
       /* Whether the backend may promote immediates into the FAU */

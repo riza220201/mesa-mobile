@@ -189,3 +189,86 @@ pan_nir_fuse_io_cvt(nir_shader *nir, const struct pan_varying_layout *layout)
                                        nir_metadata_control_flow,
                                        (void *)layout);
 }
+
+/* Does the value end up as a source of a texture instruction? */
+static bool
+feeds_texture(nir_def *def, unsigned depth)
+{
+   nir_foreach_use(src, def) {
+      nir_instr *instr = nir_src_use_instr(src);
+
+      if (instr->type == nir_instr_type_tex)
+         return true;
+
+      if (instr->type != nir_instr_type_alu || depth == 0)
+         continue;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.bit_size == 32 && feeds_texture(&alu->def, depth - 1))
+         return true;
+   }
+
+   return false;
+}
+
+static bool
+widen_coord_load(struct nir_builder *b, nir_intrinsic_instr *load,
+                 UNUSED void *data)
+{
+   if (load->intrinsic != nir_intrinsic_load_interpolated_input ||
+       load->def.bit_size != 16 || load->def.num_components != 1)
+      return false;
+
+   bool all_widened = true, coord = false;
+   nir_foreach_use_including_if(src, &load->def) {
+      nir_alu_instr *alu =
+         !nir_src_is_if(src) &&
+               nir_src_use_instr(src)->type == nir_instr_type_alu
+            ? nir_instr_as_alu(nir_src_use_instr(src))
+            : NULL;
+
+      if (alu && alu->op == nir_op_f2f32)
+         coord |= feeds_texture(&alu->def, 4);
+      else
+         all_widened = false;
+   }
+
+   if (!coord && !all_widened)
+      return false;
+
+   b->cursor = nir_before_instr(&load->instr);
+   nir_intrinsic_instr *wide =
+      nir_instr_as_intrinsic(nir_instr_clone(b->shader, &load->instr));
+   wide->def.bit_size = 32;
+   nir_intrinsic_set_dest_type(wide, nir_type_float32);
+   nir_builder_instr_insert(b, &wide->instr);
+
+   nir_foreach_use(src, &load->def) {
+      nir_instr *instr = nir_src_use_instr(src);
+      if (instr->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_f2f32 &&
+          (all_widened || feeds_texture(&alu->def, 4)))
+         nir_def_rewrite_uses(&alu->def, &wide->def);
+   }
+
+   /* The conversions stay behind for nir_opt_dce: the pass may already hold the
+    * next instruction, so none can be removed here. */
+   return true;
+}
+
+/* A mediump varying is stored in 16 bits, but a texture coordinate has to be
+ * interpolated in 32: 16 bits cannot tell the texels of a 2048 pixel texture
+ * apart.  pan_nir_fuse_io_cvt() widens a load when all of it is converted, which
+ * fails once a coordinate shares its slot with a color.  Give the coordinates a
+ * load of their own while the loads are still scalar; nir_opt_vectorize_io()
+ * keeps the two sizes apart.
+ */
+bool
+pan_nir_widen_coord_loads(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, widen_coord_load,
+                                     nir_metadata_control_flow, NULL);
+}

@@ -326,8 +326,11 @@ void
 pan_varying_collect_formats(struct pan_varying_layout *layout, nir_shader *nir,
                             unsigned arch, bool is_sw_vs)
 {
+   /* PATCH: a TES in front of a geometry shader writes memory records, its
+    * layout is empty (gallium panfrost). */
    assert(nir->info.stage == MESA_SHADER_VERTEX ||
-          nir->info.stage == MESA_SHADER_FRAGMENT);
+          nir->info.stage == MESA_SHADER_FRAGMENT ||
+          (nir->info.stage == MESA_SHADER_TESS_EVAL && is_sw_vs));
    memset(layout, 0, sizeof(*layout));
 
    struct slot_info slots[64] = {0};

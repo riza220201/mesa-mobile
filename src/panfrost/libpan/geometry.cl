@@ -102,6 +102,12 @@ panlib_gs_setup_indirect(constant struct panlib_gs_indirect_params *a)
                           a->prefix_sum, a->max_indices,
                           (enum poly_gs_shape)a->shape);
 
+   if (a->atomic_log_words) {
+      p->atomic_log = poly_heap_alloc(
+         (global struct poly_heap *)a->heap,
+         p->input_primitives * a->atomic_log_words * 4, 16);
+   }
+
    if (a->first_vertex_sysval)
       *(global int *)a->first_vertex_sysval =
          a->index_size_B ? (int)draw[3] : (int)draw[2];
@@ -344,6 +350,33 @@ panlib_tes_xfb_setup(global struct panlib_tes_xfb_params *p)
 
    p->count = count / vpp * vpp;
    panlib_gs_patch_job(p->job, p->count, 1);
+}
+
+/* The same for a vertex shader draw. Its instances follow each other in the
+ * buffers, so the shader drops what does not fit (xfb.limit). */
+KERNEL(1)
+panlib_xfb_draw_setup(global struct panlib_xfb_draw_params *a)
+{
+   global struct panlib_tes_xfb_params *p = &a->xfb;
+   global uint *offsets = (global uint *)p->offsets;
+   uint vpp = p->verts_per_prim;
+   ulong total = (ulong)a->out_count * a->instances;
+
+   for (uint b = 0; b < 4; b++) {
+      if (!p->stride[b])
+         continue;
+
+      uint avail = p->size[b] > offsets[b] ? p->size[b] - offsets[b] : 0;
+      total = min(total, (ulong)(avail / (p->stride[b] * vpp) * vpp));
+   }
+   p->count = total;
+
+   if (a->limit_sysval)
+      *(global uint *)a->limit_sysval = p->count;
+   if (a->num_vertices_sysval)
+      *(global uint *)a->num_vertices_sysval = a->out_count;
+
+   panlib_gs_patch_job(p->job, a->out_count, a->instances);
 }
 
 KERNEL(1)

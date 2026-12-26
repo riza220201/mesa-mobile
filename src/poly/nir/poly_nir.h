@@ -41,6 +41,10 @@ struct poly_gs_info {
    /* Whether the GS writes to a stream other than stream #0 */
    bool multistream;
 
+   /* 32-bit words per input primitive in poly_geometry_params::atomic_log, 0 if
+    * the shader uses no result of an atomic (or the driver did not ask) */
+   uint16_t atomic_log_words;
+
    /* Shape of the rasterization draw, named by the instance ID */
    enum poly_gs_shape shape;
 
@@ -50,7 +54,7 @@ struct poly_gs_info {
 
 bool poly_nir_lower_gs(struct nir_shader *gs, struct nir_shader **gs_count,
                        struct nir_shader **gs_copy, struct nir_shader **pre_gs,
-                       struct poly_gs_info *info);
+                       struct poly_gs_info *info, bool log_atomics);
 
 bool poly_nir_lower_tcs(struct nir_shader *tcs,
                         bool can_ignore_shader_out_barriers);

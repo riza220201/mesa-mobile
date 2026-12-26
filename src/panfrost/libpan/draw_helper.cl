@@ -650,30 +650,6 @@ panlib_v9_cond_render(global const uint32_t *pred, uint32_t inverted,
       header[4] = (header[4] & ~(0x7fu << 1)) | (type << 1);
    }
 }
-/* Instance-rate vertex attributes start fetching at firstInstance. The CPU
- * folds base_instance * stride into each such descriptor's Offset when it knows
- * firstInstance (emit_vs_attrib, same scheme as the CSF path); for an indirect
- * draw it only had the placeholder 0, so the helper adds the real value here.
- * Offset is the plain int32 at word 2 of the Attribute descriptor (v9.xml,
- * "Offset" start 2:0 size 32). The words are written directly rather than via
- * pan_pack because word 4 of the same descriptor carries two overlapping field
- * definitions. Descriptors are PANVK_DESCRIPTOR_SIZE = 32 bytes apart, and the
- * driver set holding them is allocated per draw, so the add cannot accumulate
- * across draws. */
-static void
-panlib_v9_patch_instance_attribs(global uint8_t *vs_attribs, uint32_t mask,
-                                 global uint32_t *strides, uint32_t first_instance)
-{
-   if (!vs_attribs || !mask || !first_instance)
-      return;
-   for (uint32_t i = 0; i < 16; i++) {
-      if (!(mask & (1u << i)))
-         continue;
-      global int32_t *offset = (global int32_t *)(vs_attribs + i * 32 + 8);
-      *offset += (int32_t)(first_instance * strides[i]);
-   }
-}
-
 /* v9 indirect draw helper.
  *
  * Job Manager hardware has no indirect-draw descriptor on any generation, so

@@ -49,6 +49,18 @@ panlib_indirect_dispatch(constant VkDispatchIndirectCommand *cmd,
       cfg.workgroup_count_x = num_x;
       cfg.workgroup_count_y = num_y;
       cfg.workgroup_count_z = num_z;
+
+      /* The task size was chosen along X without knowing the counts, see
+       * pan_split_dispatch_v9(). */
+      if (cfg.task_axis == MALI_TASK_AXIS_X && cfg.task_increment > num_x) {
+         cfg.task_axis = MALI_TASK_AXIS_Y;
+         cfg.task_increment = max(cfg.task_increment / num_x, 1u);
+
+         if (cfg.task_increment > num_y) {
+            cfg.task_axis = MALI_TASK_AXIS_Z;
+            cfg.task_increment = max(cfg.task_increment / num_y, 1u);
+         }
+      }
    }
 #else
    global struct mali_invocation_packed *invocation =

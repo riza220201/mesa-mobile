@@ -85,11 +85,20 @@ bi_write_mask(bi_instr *I)
    return mask;
 }
 
+/* A fused fetch is a texture message, but it interpolates its coordinate with the
+ * same hidden position as the varying loads. */
+static bool
+bi_uses_hidden_register(const bi_instr *I)
+{
+   return bi_get_opcode_props(I)->message == BIFROST_MESSAGE_VARYING ||
+          I->op == BI_OPCODE_VAR_TEX_BUF_SINGLE;
+}
+
 static bool
 bi_ld_vary_writes_hidden_register(const bi_instr *I)
 {
-   /* Only varying loads can write the hidden register */
-   if (bi_get_opcode_props(I)->message != BIFROST_MESSAGE_VARYING)
+   /* Only varying loads and fused fetches can write the hidden register */
+   if (!bi_uses_hidden_register(I))
       return false;
 
    /* They only write in some update modes */
@@ -133,7 +142,7 @@ bi_push_instr(struct bi_scoreboard_state *st, bi_instr *I)
    if (bi_is_memory_access(I))
       st->memory |= BITFIELD_BIT(I->slot);
 
-   if (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_VARYING)
+   if (bi_uses_hidden_register(I))
       st->varying |= BITFIELD_BIT(I->slot);
 }
 

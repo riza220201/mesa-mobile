@@ -744,6 +744,8 @@ done:
                st.progress = true;
             }
          }
+
+         nir_progress(true, impl, nir_metadata_control_flow);
       }
 
       /* Phase 4: allocate the FAU words for the results */

@@ -28,6 +28,7 @@ libpanfrost_bifrost_files = files(
   'bi_ra.c',
   'bi_ra_ssa.c',
   'bi_spill_ssa.c',
+  'bifrost_nir_opt_one_lane.c',
   'bi_reindex_ssa.c',
   'bi_repair_ssa.c',
   'bi_validate.c',

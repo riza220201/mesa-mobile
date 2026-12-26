@@ -294,6 +294,47 @@ pan_calc_workgroups_per_task(const struct pan_compute_dim *shader_local_size,
    return wg_per_task;
 }
 
+/* The threads of one compute task on the v9 Job Manager. A core runs several
+ * tasks; larger ones gain nothing (mesa-mobile tools/probes/vkwgsize.c: flat from
+ * 256 to 2048). */
+#define PAN_V9_THREADS_PER_TASK 256
+
+/* How a compute job is cut into tasks: task_increment workgroups along task_axis
+ * (0 = X, 1 = Y, 2 = Z), with everything of the axes below.
+ *
+ * A task runs on one core, and workgroups are only merged into one warp inside a
+ * task. So one workgroup per task leaves warps empty (4 of 16 threads for a local
+ * size of 4), and one task for the whole job leaves the other core idle.
+ *
+ * wg_count == NULL: indirect. The size is for X, panlib_indirect_dispatch() moves
+ * on to the next axis when X is too short. */
+static inline void
+pan_split_dispatch_v9(const struct pan_compute_dim *local_size,
+                      const struct pan_compute_dim *wg_count,
+                      const struct pan_kmod_dev_props *props,
+                      unsigned *task_axis, unsigned *task_increment)
+{
+   const unsigned threads_per_wg =
+      MAX2(local_size->x * local_size->y * local_size->z, 1);
+   unsigned axis = 0;
+   unsigned increment = MAX2(PAN_V9_THREADS_PER_TASK / threads_per_wg, 1);
+
+   if (wg_count) {
+      const uint32_t count[] = {wg_count->x, wg_count->y};
+      const uint64_t total = (uint64_t)wg_count->x * wg_count->y * wg_count->z;
+      const unsigned cores = MAX2(util_bitcount64(props->shader_present), 1);
+
+      /* A small dispatch still goes to all cores. */
+      increment = MIN2(increment, MAX2(DIV_ROUND_UP(total, cores), 1));
+
+      for (; axis < 2 && increment > count[axis]; axis++)
+         increment = MAX2(increment / MAX2(count[axis], 1), 1);
+   }
+
+   *task_axis = axis;
+   *task_increment = increment;
+}
+
 static inline unsigned
 pan_calc_wls_instances(const struct pan_compute_dim *shader_local_size,
                        const struct pan_kmod_dev_props *props,

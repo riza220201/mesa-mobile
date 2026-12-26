@@ -458,6 +458,64 @@ va_optimize_forward(bi_context *ctx)
    } while (progress);
 }
 
+/* Are both halves of this comparison result the same? */
+static bool
+va_is_replicated_cmp(const bi_instr *I)
+{
+   switch (I->op) {
+   case BI_OPCODE_FCMP_OR_F32:
+   case BI_OPCODE_FCMP_AND_F32:
+   case BI_OPCODE_ICMP_OR_U32:
+   case BI_OPCODE_ICMP_OR_S32:
+   case BI_OPCODE_ICMP_AND_U32:
+   case BI_OPCODE_ICMP_AND_S32:
+      return I->result_type == BI_RESULT_TYPE_M1 &&
+             I->dest[0].swizzle == BI_SWIZZLE_H01;
+   case BI_OPCODE_FCMP_OR_V2F16:
+   case BI_OPCODE_FCMP_AND_V2F16:
+   case BI_OPCODE_ICMP_OR_V2U16:
+   case BI_OPCODE_ICMP_OR_V2S16:
+   case BI_OPCODE_ICMP_AND_V2U16:
+   case BI_OPCODE_ICMP_AND_V2S16:
+      bi_foreach_src(I, s) {
+         if (I->src[s].swizzle != BI_SWIZZLE_H00 &&
+             I->src[s].swizzle != BI_SWIZZLE_H11 &&
+             !bi_is_value_equiv(I->src[s], bi_zero()))
+            return false;
+      }
+      return I->dest[0].swizzle == BI_SWIZZLE_H01;
+   default:
+      return false;
+   }
+}
+
+/* MUX.v2i16 with a scalar condition reads one half of it twice. When both
+ * halves are the same it needs no swizzle, and can become CSEL.v2u16. */
+void
+va_opt_mux_condition(bi_context *ctx)
+{
+   bi_instr **lut = rzalloc_array(ctx, bi_instr *, ctx->ssa_alloc);
+
+   bi_foreach_instr_global(ctx, I) {
+      bi_foreach_dest(I, d)
+         lut[I->dest[d].value] = I;
+   }
+
+   bi_foreach_instr_global(ctx, I) {
+      if (I->op != BI_OPCODE_MUX_V2I16 || I->mux != BI_MUX_INT_ZERO ||
+          !bi_is_ssa(I->src[2]) || I->src[2].offset ||
+          (I->src[2].swizzle != BI_SWIZZLE_H00 &&
+           I->src[2].swizzle != BI_SWIZZLE_H11))
+         continue;
+
+      const bi_instr *cond = lut[I->src[2].value];
+      if (cond && cond->nr_dests == 1 && va_is_replicated_cmp(cond))
+         I->src[2].swizzle = BI_SWIZZLE_H01;
+   }
+
+   ralloc_free(lut);
+}
+
 void
 va_optimize(bi_context *ctx)
 {

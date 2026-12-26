@@ -47,6 +47,15 @@ bifrost_late_vectorize(void)
    return debug_get_option_bifrost_late_vectorize();
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(bifrost_no_one_lane, "PAN_NO_ONE_LANE", false)
+
+/* Control: keep mediump math that fills one lane in 16 bits (v9) */
+bool
+bifrost_no_one_lane(void)
+{
+   return debug_get_option_bifrost_no_one_lane();
+}
+
 void
 bifrost_init_debug_options() {
    bifrost_debug = debug_get_option_bifrost_debug();

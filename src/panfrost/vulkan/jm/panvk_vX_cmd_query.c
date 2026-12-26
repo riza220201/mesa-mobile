@@ -155,7 +155,7 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
          cmd->cur_batch != NULL &&
          (split_batch || cmd->cur_batch->fb.desc.gpu ||
           cmd->cur_batch->vtc_jc.first_tiler ||
-          cmd->cur_batch->vtc_jc.job_index >= UINT16_MAX - 2 * count - 2);
+          panvk_batch_job_count(cmd->cur_batch) >= UINT16_MAX - 2 * count - 2);
 
       if (end_sync)
          panvk_per_arch(cmd_close_batch)(cmd);
@@ -199,7 +199,7 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       panvk_per_arch(cmd_close_batch)(cmd);
 
    if (cmd->cur_batch && cmd->cur_batch->query_batch &&
-       cmd->cur_batch->vtc_jc.job_index >=
+       panvk_batch_job_count(cmd->cur_batch) >=
           UINT16_MAX - pool->reports_per_query - 2)
       panvk_per_arch(cmd_close_batch)(cmd);
 

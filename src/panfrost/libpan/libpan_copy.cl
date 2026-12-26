@@ -99,8 +99,10 @@ panlib_ubo_gather(constant struct panlib_ubo_gather *g)
    const uint32_t nthreads = cl_num_groups.x * PANLIB_UBO_GATHER_WG_SIZE;
 
    for (uint32_t i = cl_global_id.x; i < n; i += nthreads) {
+      const uint32_t words = PANLIB_UBO_WORD_COUNT(w[i].flags);
+      global uint32_t *dst = (global uint32_t *)w[i].dst;
       uint64_t src = w[i].src;
-      uint32_t value = 0;
+      uint32_t valid = src ? words : 0;
 
       if (src && (w[i].flags & PANLIB_UBO_WORD_FROM_DESC)) {
          global const uint32_t *d = (global const uint32_t *)src;
@@ -108,16 +110,16 @@ panlib_ubo_gather(constant struct panlib_ubo_gather *g)
          const uint32_t size = d[1];
          const uint64_t addr = upsample(d[3], d[2]);
 
-         src = (type == MALI_DESCRIPTOR_TYPE_BUFFER && addr &&
-                (uint64_t)w[i].offset + 4 <= size)
-                  ? addr + w[i].offset
-                  : 0;
+         valid = 0;
+         if (type == MALI_DESCRIPTOR_TYPE_BUFFER && addr &&
+             size > w[i].offset)
+            valid = min(words, (size - w[i].offset) / 4);
+         src = addr + w[i].offset;
       }
 
-      if (src)
-         value = *(global const uint32_t *)src;
-
-      *(global uint32_t *)w[i].dst = value;
+      global const uint32_t *in = (global const uint32_t *)src;
+      for (uint32_t j = 0; j < words; j++)
+         dst[j] = j < valid ? in[j] : 0;
    }
 }
 #endif

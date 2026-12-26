@@ -407,9 +407,14 @@ lower_fs_input_load(nir_builder *b,
       nir_def *offset_B = nir_imm_int(b, slot->offset);
 
       if (load->intrinsic == nir_intrinsic_load_interpolated_input) {
+         /* The size in memory is the slot's: pan_nir_widen_coord_loads() reads
+          * 16-bit slots into 32 bits. */
+         const nir_alu_type src_type =
+            nir_type_float | nir_alu_type_get_type_size(slot->alu_type);
+
          res = nir_load_var_buf_pan(b, load_comps, load->def.bit_size,
                                     offset_B, sample_src,
-                                    .src_type = dest_type,
+                                    .src_type = src_type,
                                     .io_semantics = sem,
                                     .flags = sample_loc);
       } else {

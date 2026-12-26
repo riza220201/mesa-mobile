@@ -19,6 +19,13 @@ struct panvk_push_constant_state {
    uint64_t data[MAX_PUSH_CONSTANTS_SIZE / sizeof(uint64_t)];
 };
 
+#if PAN_ARCH == 9
+uint64_t *
+panvk_per_arch(cmd_find_fs_fau)(struct panvk_cmd_buffer *cmdbuf,
+                                const struct panvk_shader_variant *fs,
+                                const struct panvk_shader_variant *pilot);
+#endif
+
 VkResult panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
    struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *shader,
    struct pan_ptr *push_uniforms, uint32_t repeat_count);

@@ -9,6 +9,7 @@
 
 #include "pan_shader.h"
 #include "nir/tgsi_to_nir.h"
+#include "util/u_debug.h"
 #include "util/u_memory.h"
 #include "util/u_prim.h"
 #include "nir_builder.h"
@@ -23,6 +24,8 @@
 #include "compiler/bifrost/bifrost_compile.h"
 #include "panfrost/compiler/midgard/midgard_quirks.h"
 #include "shader_enums.h"
+
+DEBUG_GET_ONCE_BOOL_OPTION(pan_gl_mirror_offset, "PAN_GL_V9_MIRROR_OFFSET", true)
 
 static struct panfrost_uncompiled_shader *
 panfrost_alloc_shader(const nir_shader *nir)
@@ -842,6 +845,12 @@ panfrost_shader_compile(struct panfrost_screen *screen,
    /* Lower resource indices */
    NIR_PASS(_, s, panfrost_nir_lower_res_indices, dev->arch);
 
+   /* PATCH v9: the texture unit gets texel offsets wider than a level wrong
+    * with GL_MIRRORED_REPEAT, like in PanVK. Needs the texture and sampler
+    * handles from above. PAN_GL_V9_MIRROR_OFFSET=0 skips it (control). */
+   if (dev->arch == 9 && debug_get_option_pan_gl_mirror_offset())
+      NIR_PASS(_, s, pan_nir_lower_tex_mirror_offset);
+
    /* PATCH: the transform feedback variant fetches the attributes of the
     * vertex the draw lists (panfrost_xfb_vertex). Their bases are attribute
     * table handles by now, what pan_nir_lower_vs_inputs expects. */
@@ -1547,7 +1556,8 @@ panfrost_create_gs(struct pipe_context *pctx,
       nir->info.gs.active_stream_mask = 1;
 
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
-   NIR_PASS(_, nir, poly_nir_lower_gs, &count, &rast, &pre, info);
+   NIR_PASS(_, nir, poly_nir_lower_gs, &count, &rast, &pre, info,
+            false);
 
    /* RAST: the hardware vertex shader of the draw. libpoly built it after
     * this CSO was preprocessed, with variables of its own (the per-slot
@@ -1560,14 +1570,19 @@ panfrost_create_gs(struct pipe_context *pctx,
             nir_metadata_control_flow, (void *)&gs_outputs);
    NIR_PASS(_, rast, nir_opt_dce);
 
-   /* RAST is the vertex shader the fragment shader links against: narrow
-    * its mediump outputs the way the linker narrows a vertex shader's
-    * (pan_nir_lower_mediump_io), or a flat mediump input reads the low half
-    * of a 32-bit value (dEQP builtin_functions.*_mediump_geometry). */
-   NIR_PASS(_, rast, nir_shader_intrinsics_pass, panfrost_mark_mediump_output,
-            nir_metadata_all, &mediump_outputs);
-   rast->info.next_stage = MESA_SHADER_FRAGMENT;
-   pan_nir_lower_mediump_io(rast);
+   /* RAST is the vertex shader the fragment shader links against. Linked
+    * together with a geometry shader, that one keeps 32-bit inputs
+    * (pan_nir_lower_mediump_io), and so do the outputs here. In a program of
+    * its own it does not know about the geometry shader and narrows its mediump
+    * inputs: do the same, or a flat mediump input reads the low half of a
+    * 32-bit value. */
+   if (nir->info.separate_shader) {
+      NIR_PASS(_, rast, nir_shader_intrinsics_pass,
+               panfrost_mark_mediump_output, nir_metadata_all,
+               &mediump_outputs);
+      rast->info.next_stage = MESA_SHADER_FRAGMENT;
+      pan_nir_lower_mediump_io(rast);
+   }
 
    nir_shader_gather_info(rast, nir_shader_get_entrypoint(rast));
    NIR_PASS(_, rast, nir_shader_intrinsics_pass, panfrost_fix_rast_output_base,
@@ -1620,6 +1635,8 @@ panfrost_create_gs(struct pipe_context *pctx,
       if (!s)
          continue;
       NIR_PASS(_, s, poly_nir_lower_sysvals);
+      /* PRE is built from scratch and reads no uniform buffer at all */
+      s->info.first_ubo_is_default_ubo = true;
       s->info.stage = MESA_SHADER_COMPUTE;
       memset(&s->info.cs, 0, sizeof(s->info.cs));
       s->info.workgroup_size[0] = 1;

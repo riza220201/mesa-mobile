@@ -203,7 +203,12 @@ struct panvk_graphics_sysvals {
       aligned_u64 base[MAX_XFB_BUFFERS];
       aligned_u64 offset_ptr[MAX_XFB_BUFFERS];
       uint32_t num_vertices;
-      uint32_t _pad;
+      /* The XFB variant fetches the indices of the draw itself, 0: none */
+      uint32_t index_size;
+      aligned_u64 index_buffer;
+      uint32_t index_range_el;
+      /* Vertices from this one on do not fit in the buffers */
+      uint32_t limit;
    } xfb;
 
    struct {
@@ -243,6 +248,8 @@ struct panvk_graphics_sysvals {
    float depth_bounds[2];
    uint32_t depth_bounds_samples;
    float depth_bounds_scale;
+   /* PATCH v9: where the fragment pilot of this draw puts its results */
+   aligned_u64 pilot_dst;
 #endif
 } __attribute__((aligned(FAU_WORD_SIZE)));
 
@@ -421,8 +428,8 @@ enum panvk_bifrost_desc_table_type {
 #define MAX_SYSVAL_FAUS     MAX2(MAX_COMPUTE_SYSVAL_FAUS, MAX_GFX_SYSVAL_FAUS)
 #define MAX_PUSH_CONST_FAUS (MAX_PUSH_CONSTANTS_SIZE / FAU_WORD_SIZE)
 
-/* PANVK_UBO_PUSH (v9, experiment, off by default): one 32-bit UBO word
- * that the shader reads from the FAU instead of the UBO. */
+/* PANVK_UBO_PUSH (v9): one 32-bit UBO word that the shader reads from the FAU
+ * instead of the UBO. */
 struct panvk_ubo_push_word {
    /* 1: dynamic buffer `idx` of set `set`; 0: descriptor `idx` of set
     * `set` (a BUFFER descriptor). */
@@ -433,7 +440,10 @@ struct panvk_ubo_push_word {
    uint32_t offset;
 };
 
-#define PANVK_MAX_UBO_PUSH_WORDS 64
+/* The FAU has room for 128 words, sysvals and push constants included. A
+ * fragment shader of Bleach reads 51 different words in the median, a vertex
+ * shader 74. */
+#define PANVK_MAX_UBO_PUSH_WORDS 112
 
 struct panvk_shader_fau_info {
    BITSET_DECLARE(used_sysvals, MAX_SYSVAL_FAUS);
@@ -444,6 +454,9 @@ struct panvk_shader_fau_info {
     * ubo_push_start (64-bit units), two words per FAU. */
    uint32_t ubo_push_start;
    uint32_t ubo_push_count;
+   /* PATCH v9: results of the fragment pilot, FAU index and 32-bit words. */
+   uint32_t pilot_start;
+   uint32_t pilot_count;
    struct panvk_ubo_push_word ubo_push[PANVK_MAX_UBO_PUSH_WORDS];
 };
 
@@ -654,6 +667,20 @@ struct panvk_shader {
    struct panvk_shader_variant variants[];
 };
 
+#if PAN_ARCH == 9
+enum panvk_fs_variant {
+   /* Runs per pixel. */
+   PANVK_FS_VARIANT_HW,
+
+   /* Compute shader with one thread that runs once per draw, before the
+    * fragment job: computes what only depends on uniforms and writes it into
+    * the FAU of the hardware variant. Empty if there is nothing to gain. */
+   PANVK_FS_VARIANT_PILOT,
+
+   PANVK_FS_VARIANTS,
+};
+#endif
+
 static inline unsigned
 panvk_shader_num_variants(mesa_shader_stage stage)
 {
@@ -664,6 +691,8 @@ panvk_shader_num_variants(mesa_shader_stage stage)
 #if PAN_ARCH == 9
    if (stage == MESA_SHADER_TESS_EVAL)
       return PANVK_TES_VARIANTS;
+   if (stage == MESA_SHADER_FRAGMENT)
+      return PANVK_FS_VARIANTS;
 #endif
 
    if (stage == MESA_SHADER_GEOMETRY)
@@ -715,6 +744,11 @@ panvk_shader_variant_name(const struct panvk_shader *shader,
       return panvk_tes_variant_name[i];
    }
 
+#if PAN_ARCH == 9
+   if (shader->vk.stage == MESA_SHADER_FRAGMENT)
+      return i == PANVK_FS_VARIANT_PILOT ? "Pilot" : "Hardware";
+#endif
+
    assert(panvk_shader_num_variants(shader->vk.stage) == 1);
 
    return NULL;
@@ -726,9 +760,24 @@ panvk_shader_only_variant(const struct panvk_shader *shader)
    if (!shader)
       return NULL;
 
-   assert(panvk_shader_num_variants(shader->vk.stage) == 1);
+   /* The pilot of a fragment shader is an addition to variant 0. */
+   assert(shader->vk.stage == MESA_SHADER_FRAGMENT ||
+          panvk_shader_num_variants(shader->vk.stage) == 1);
    return &shader->variants[0];
 }
+
+#if PAN_ARCH == 9
+/* NULL if the shader has none */
+static inline const struct panvk_shader_variant *
+panvk_shader_fs_pilot(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_FRAGMENT ||
+       !shader->variants[PANVK_FS_VARIANT_PILOT].bin_size)
+      return NULL;
+
+   return &shader->variants[PANVK_FS_VARIANT_PILOT];
+}
+#endif
 
 /* PATCH v9: the hardware vertex stage variant of whatever shader is bound
  * as gfx.vs.shader -- an API VS (HW variant), a TES (HW variant) or a GS (RAST

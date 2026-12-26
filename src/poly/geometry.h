@@ -256,6 +256,12 @@ struct poly_geometry_params {
     */
    DEVICE(uint) count_buffer;
 
+   /* Results of the API atomics, poly_gs_info::atomic_log_words words per input
+    * primitive. Written by the main geometry shader, read by the variants that
+    * run it again. Allocated like the count buffer.
+    */
+   DEVICE(uint) atomic_log;
+
    /* Address of the primitives generated counters */
    DEVICE(uint) prims_generated_counter[POLY_MAX_VERTEX_STREAMS];
    DEVICE(uint) xfb_prims_generated_counter[POLY_MAX_VERTEX_STREAMS];
@@ -319,8 +325,8 @@ struct poly_geometry_params {
     */
    uint32_t input_topology;
 } PACKED;
-static_assert(sizeof(struct poly_geometry_params) == 79 * 4,
-              "struct poly_geometry_params must be 79 words");
+static_assert(sizeof(struct poly_geometry_params) == 81 * 4,
+              "struct poly_geometry_params must be 81 words");
 
 static inline void
 poly_geometry_params_init(struct poly_geometry_params *p,

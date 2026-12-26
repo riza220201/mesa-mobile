@@ -43,7 +43,8 @@ struct panlib_gs_indirect_params {
    uint32_t max_indices;
    uint32_t shape;
    uint32_t draw_index;
-   uint32_t pad;
+   /* poly_gs_info::atomic_log_words */
+   uint32_t atomic_log_words;
 };
 
 /* Parameters of panlib_unroll_restart(), written by the CPU per draw. */
@@ -129,4 +130,57 @@ struct panlib_tes_xfb_params {
    uint32_t size[4];
    uint32_t verts_per_prim;
    uint32_t count;
+};
+
+/* Transform feedback of a vertex shader draw. panlib_xfb_draw_setup() works out
+ * how many vertices fit in the buffers, panlib_tes_xfb_add() (this is its first
+ * member) advances the offsets by that. With primitive restart
+ * panlib_xfb_unroll_restart() first writes a list without restarts, and the
+ * setup gives the parked capture job its grid. */
+struct panlib_xfb_draw_params {
+   struct panlib_tes_xfb_params xfb;
+   /* Of the draw, the first index applied */
+   uint64_t index_buffer;
+   /* uint32_t[], room for the draw without any restart */
+   uint64_t out_indices;
+   /* xfb.num_vertices in the push uniforms of the capture job, or 0 */
+   uint64_t num_vertices_sysval;
+   /* xfb.limit there, or 0 */
+   uint64_t limit_sysval;
+   uint32_t index_range_el;
+   uint32_t index_size_B;
+   uint32_t index_count;
+   uint32_t instances;
+   /* enum panlib_xfb_topology, or -1: independent primitives */
+   int32_t topology;
+   /* Captured vertices per instance, by the unrolling with restart */
+   uint32_t out_count;
+   /* Primitive restart is enabled */
+   uint32_t restart;
+   uint32_t pad;
+};
+
+/* Transform feedback of an indirect vertex shader draw:
+ * panlib_xfb_unroll_indirect() reads the command, allocates the index list from
+ * the heap and fills what the CPU could not know. */
+struct panlib_xfb_indirect_params {
+   /* struct panlib_xfb_draw_params; index_buffer and index_range_el are the
+    * bound ones there, without the first index */
+   uint64_t draw_params;
+   /* VkDrawIndirectCommand or VkDrawIndexedIndirectCommand */
+   uint64_t draw;
+   /* u32 draw count of vkCmdDraw*IndirectCount, 0 otherwise */
+   uint64_t draw_count;
+   /* struct poly_heap */
+   uint64_t heap;
+   /* Push uniforms of the capture job, 0 when not used */
+   uint64_t index_buffer_sysval;
+   uint64_t first_vertex_sysval;
+   uint64_t base_instance_sysval;
+   /* Attribute descriptors of the capture job (its own copy) and the stride of
+    * each one that attrib_mask marks as instance-rate */
+   uint64_t attribs;
+   uint64_t attrib_strides;
+   uint32_t attrib_mask;
+   uint32_t draw_index;
 };

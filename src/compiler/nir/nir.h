@@ -7492,6 +7492,11 @@ typedef struct nir_opt_preamble_options {
     */
    nir_instr_filter_cb avoid_instr_cb;
 
+   /* Optional: false for instructions that must not run in the preamble, on top
+    * of what the pass excludes itself.
+    */
+   nir_instr_filter_cb can_move_cb;
+
    const void *cb_data;
 } nir_opt_preamble_options;
 
